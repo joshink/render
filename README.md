@@ -98,28 +98,213 @@ track "background" {
 
 ## Capabilities
 
-| Area | Details | Reference |
-| :--- | :--- | :--- |
-| **Multi-track compositing** | Z-ordered tracks (`0` = back), sequential clips per track, 12 blend modes, animated transforms (`position`, `scale`, `rotation`, `opacity`). | [SPEC.md §3.5–3.7](./SPEC.md#35-tracks) |
-| **Built-in effects** | 14 registered effects (`bloom`, `blur`, `brightness`, `contrast`, `crt`, `depth_blur`, `film_flicker`, `film_grain`, `flow`, `glow`, `grayscale`, `hue_rotate`, `lut`, `saturation`) plus 16 additional WGSL shaders in `library/effects/`. Per-clip effects run in isolated clip space before blending. | [SPEC.md §5.1](./SPEC.md#51-registered-effects) |
-| **Custom WGSL shaders** | Load `.wgsl` files via `-I`/`--include` or `shader` assets. Shaders are validated and reflected by name via `naga` (fields may appear in any order) and compiled lazily with per-thread caching. | [SPEC.md §7](./SPEC.md#7-custom-shader-contract) |
-| **Color LUTs** | 1D/3D `.cube` and HALD CLUT assets applied via the `lut` effect with GPU trilinear interpolation. | [SPEC.md §3.4](./SPEC.md#34-assets) |
-| **Transitions** | `fade`, `wipe`, `flash_burn`, `focus_in`, `slide_switch`, or custom WGSL shaders between adjacent clips on a track. | [SPEC.md §5.2](./SPEC.md#52-built-in-transitions) |
-| **Text & layout** | Simple text or `vstack`/`hstack`/`zstack`/`spacer` layouts, variable OpenType font axes (`swash`, bundled `library/fonts/Inter-VF.ttf`), and staggered `letter`/`word`/`line` entrance/exit transitions. | [SPEC.md §3.12](./SPEC.md#312-text) |
-| **Dynamic values** | Every numeric property accepts constants, eased keyframes (`linear`, `ease_in`, `ease_out`, `ease_in_out`, or `[x1, y1, x2, y2]` cubic-bezier), or math expressions (`time`, `clip_time`, `clip.duration`, `comp.width`, `comp.height`, `pi`, math functions). | [SPEC.md §4](./SPEC.md#4-dynamic-values) |
-| **Presets** | Reusable, parameterized effect chains with `$name` substitution (nested up to depth 5). | [SPEC.md §3.10](./SPEC.md#310-presets) |
-| **Audio mixing** | Parallel `audio_tracks` with `trim_start` and per-clip offsets, muxed via FFmpeg at unity gain. | [SPEC.md §3.11](./SPEC.md#311-audio-tracks) |
-| **Remote I/O** | `http(s)://` asset downloads cached with LRU eviction (`RENDER_CACHE_DIR`, `RENDER_CACHE_MAX_BYTES`, `RENDER_MAX_DOWNLOAD_BYTES`). Outputs to local disk, `s3://`, `gs://`, `mux://`, or signed `http(s)://` PUT URLs. | [SPEC.md §3.2](./SPEC.md#32-output) |
-| **CLI overrides & debug** | `--width`, `--height`, `--fps`, `--duration`, `-o`, `--set key=value`, `--emit-json`, and `--debug <dir>` (writes `logs.txt`, `review.json`, and spot-check PNGs). | [SPEC.md §2](./SPEC.md#2-command-line-interface) |
+### Multi-track compositing
+
+Z-ordered tracks (`0` is backmost) with sequential clips, 12 blend modes, and
+animated transforms (`position`, `scale`, `rotation`, `opacity`).
+
+```kdl
+track "bg" {
+    media "backdrop" 5.0 asset="bg" scale_mode="fill"
+}
+track "overlay" start=1.0 {
+    media "logo" 4.0 asset="logo" scale_mode="fit" blend_mode="screen" {
+        transform {
+            position 960 540
+            scale 0.4
+            rotation 12.0
+        }
+    }
+}
+```
+
+[SPEC.md §3.5–3.7](./SPEC.md#35-tracks) · [KDL.md](./KDL.md#clips)
+
+### Built-in effects
+
+14 registered effects (`bloom`, `blur`, `brightness`, `contrast`, `crt`,
+`depth_blur`, `film_flicker`, `film_grain`, `flow`, `glow`, `grayscale`,
+`hue_rotate`, `lut`, `saturation`) plus 16 additional WGSL shaders in
+`library/effects/`. Per-clip effects run in isolated clip space before blending.
+
+```kdl
+media "clip" 5.0 asset="bg" scale_mode="fill" {
+    fx {
+        glow intensity=1.2 radius=4.0 threshold=0.4
+        crt scanlineIntensity=0.35 barrelDistortion=0.15
+    }
+}
+```
+
+[SPEC.md §5.1](./SPEC.md#51-registered-effects) · [SPEC.md §5.3](./SPEC.md#53-additional-library-effects)
+
+### Custom WGSL shaders
+
+Load `.wgsl` files via `-I`/`--include` or `shader` assets. Shaders are
+validated and reflected by name via `naga` (struct fields may appear in any
+order) and compiled lazily with per-thread caching.
+
+```kdl
+shader "wave" path="shaders/custom_wave.wgsl"
+
+track "main" {
+    media "clip" 5.0 asset="bg" {
+        fx {
+            custom_shader shader="wave" amplitude=0.05 frequency=10.0
+        }
+    }
+}
+```
+
+[SPEC.md §7](./SPEC.md#7-custom-shader-contract)
+
+### Color LUTs
+
+1D/3D `.cube` and HALD CLUT assets applied via the `lut` effect with GPU
+trilinear interpolation.
+
+```kdl
+lut "grade" path="luts/teal_orange.cube"
+
+track "main" {
+    media "clip" 5.0 asset="bg" {
+        fx {
+            lut lut="grade" amount=0.8
+        }
+    }
+}
+```
+
+[SPEC.md §3.4](./SPEC.md#34-assets) · [SPEC.md §5.1](./SPEC.md#51-registered-effects)
+
+### Transitions
+
+Built-in `fade`, `wipe`, `flash_burn`, `focus_in`, and `slide_switch`
+transitions, or custom WGSL transition shaders, between clips on the same track.
+
+```kdl
+track "main" {
+    solid "a" 2.0 color="#CC3333"
+    solid "b" 2.0 color="#33CC33"
+    slide_switch "swap" from="a" to="b" dur=1.0 direction=1.0 gap_size=0.12
+}
+```
+
+[SPEC.md §5.2](./SPEC.md#52-built-in-transitions) · [KDL.md](./KDL.md#transitions)
+
+### Text & layout
+
+Simple text or `vstack`/`hstack`/`zstack`/`spacer` layouts, variable OpenType
+font axes (`swash`, bundled `library/fonts/Inter-VF.ttf`), and staggered
+`letter`/`word`/`line` entrance/exit transitions.
+
+```kdl
+font "ui" path="fonts/Inter-VF.ttf"
+
+track "titles" {
+    text "headline" 4.0 {
+        enter "rise" granularity="letter" delay=0.04 dur=0.5 easing="ease_out" {
+            from opacity=0.0 { offset 0 32 }
+        }
+        vstack spacing=12 align="center" {
+            text "HELLO" font="ui" size=72 color="#FFFFFF" {
+                axes wght=(expr)"300 + 400 * (0.5 + 0.5 * sin(clip_time * 3))"
+            }
+        }
+    }
+}
+```
+
+[SPEC.md §3.12](./SPEC.md#312-text) · [KDL.md](./KDL.md#text--layout)
+
+### Dynamic values
+
+Numeric properties accept constants, eased keyframes (`linear`, `ease_in`,
+`ease_out`, `ease_in_out`, or `[x1, y1, x2, y2]` cubic-bezier), or math
+expressions (`time`, `clip_time`, `clip.duration`, `comp.width`, `comp.height`,
+`pi`, and `sin cos tan abs sqrt pow min max clamp`).
+
+```kdl
+transform {
+    position (expr)"[comp.width * 0.5 + 50 * sin(clip_time * 2), comp.height * 0.5]"
+    opacity {
+        key 0.0 0.0 ease="ease_out"
+        key 1.0 1.0
+    }
+}
+```
+
+[SPEC.md §4](./SPEC.md#4-dynamic-values) · [KDL.md](./KDL.md#dynamic-values)
+
+### Presets
+
+Reusable, parameterized effect chains with `$name` substitution (nested up to
+depth 5).
+
+```kdl
+preset "dreamy_glow" {
+    input "strength" type="float" default=1.0
+    glow intensity="$strength" radius=4.0 threshold=0.4
+}
+
+track "main" {
+    media "clip" 5.0 asset="bg" {
+        fx {
+            preset preset="dreamy_glow" strength=1.5
+        }
+    }
+}
+```
+
+[SPEC.md §3.10](./SPEC.md#310-presets) · [KDL.md](./KDL.md#audio--presets)
+
+### Audio mixing
+
+Parallel `audio_tracks` with `trim_start` and per-clip offsets, muxed via
+FFmpeg at unity gain.
+
+```kdl
+audio "bgm" path="music.mp3"
+
+audio_track "music" start=0.0 {
+    clip "intro" asset="bgm" dur=5.0 trim_start=2.0
+}
+```
+
+[SPEC.md §3.11](./SPEC.md#311-audio-tracks) · [KDL.md](./KDL.md#audio--presets)
+
+### Remote I/O
+
+`http(s)://` asset downloads cached with LRU eviction (`RENDER_CACHE_DIR`,
+`RENDER_CACHE_MAX_BYTES`, `RENDER_MAX_DOWNLOAD_BYTES`). Outputs write to local
+disk, `s3://`, `gs://`, `mux://`, or signed `http(s)://` PUT URLs, with optional
+H.264 encode caps.
+
+```kdl
+image "bg" path="https://example.com/bg.jpg"
+
+output "s3://my-bucket/renders/out.mp4" {
+    credentials region="us-east-1"
+    encode crf=24 max_bitrate="12M"
+}
+```
+
+[SPEC.md §3.2](./SPEC.md#32-output) · [SPEC.md §3.4](./SPEC.md#34-assets)
+
+### CLI overrides & debug
+
+Override spec fields from the command line (`--width`, `--height`, `--fps`,
+`--duration`, `-o`, `--set key=value`), inspect transpiled specs with
+`--emit-json`, or capture `logs.txt`, `review.json`, and spot-check PNGs with
+`--debug <dir>`.
 
 ```bash
-# CLI overrides
-render spec.json --width 1280 --height 720 --fps 60 -o out/720p.mp4
-render spec.json --set composition.duration=10.0
-
-# Debug run (spot-check frames + logs.txt + review.json)
-render spec.json --debug ./debug
+render timeline.kdl --width 1280 --height 720 --fps 60 -o out/720p.mp4
+render timeline.kdl --set composition.duration=10.0 --debug ./debug
+render timeline.kdl --emit-json
 ```
+
+[SPEC.md §2](./SPEC.md#2-command-line-interface) · [SPEC.md §6.2](./SPEC.md#62-debug-run-layout)
 
 ## Server Mode
 
