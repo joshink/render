@@ -1508,3 +1508,138 @@ fn test_corner_radius_box_layout_and_text_shadow_gpu() {
 
     let _ = std::fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn test_alpha_mov_gif_and_hw_mp4_output_formats() {
+    let out_dir = std::env::temp_dir().join(format!("render_formats_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    // 1. ProRes 4444 .mov preserves straight alpha (corner transparent, center opaque).
+    let mov_path = out_dir.join("overlay.mov");
+    let mov_spec = render::pipeline::finalize_spec(serde_json::json!({
+        "version": "1.0",
+        "output": mov_path.to_string_lossy(),
+        "composition": { "width": 64, "height": 64, "fps": 10, "duration": 0.3 },
+        "assets": {},
+        "tracks": [{
+            "id": "card",
+            "clips": [{
+                "id": "rounded",
+                "type": "solid",
+                "duration": 0.3,
+                "corner_radius": 20.0,
+                "solid_params": { "color": [0.1, 0.8, 0.3, 1.0] }
+            }]
+        }]
+    }))
+    .unwrap();
+    render::pipeline::render(
+        mov_spec,
+        &render::pipeline::RenderOptions::default(),
+        &|_| {},
+    )
+    .unwrap();
+    assert!(
+        std::fs::metadata(&mov_path).unwrap().len() > 0,
+        ".mov file should be non-empty"
+    );
+
+    // Extract first frame of .mov to RGBA PNG via ffmpeg and check alpha preservation.
+    let extracted_png = out_dir.join("mov_frame0.png");
+    let status = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(&mov_path)
+        .args(["-frames:v", "1", "-pix_fmt", "rgba"])
+        .arg(&extracted_png)
+        .status()
+        .unwrap();
+    assert!(status.success(), "ffmpeg failed to extract .mov frame");
+    let mov_img = image::open(&extracted_png).unwrap().to_rgba8();
+    assert_eq!(
+        mov_img.get_pixel(0, 0).0[3],
+        0,
+        "ProRes 4444 .mov should preserve transparent rounded corner"
+    );
+    assert_eq!(
+        mov_img.get_pixel(32, 32).0[3],
+        255,
+        "ProRes 4444 .mov center should be opaque"
+    );
+
+    // 2. Animated .gif output with palette transparency.
+    let gif_path = out_dir.join("loop.gif");
+    let gif_spec = render::pipeline::finalize_spec(serde_json::json!({
+        "version": "1.0",
+        "output": gif_path.to_string_lossy(),
+        "composition": { "width": 64, "height": 64, "fps": 10, "duration": 0.4 },
+        "assets": {},
+        "tracks": [{
+            "id": "main",
+            "clips": [
+                {
+                    "id": "a",
+                    "type": "solid",
+                    "duration": 0.2,
+                    "corner_radius": 18.0,
+                    "solid_params": { "color": [1.0, 0.2, 0.2, 1.0] }
+                },
+                {
+                    "id": "b",
+                    "type": "solid",
+                    "duration": 0.2,
+                    "corner_radius": 18.0,
+                    "solid_params": { "color": [0.2, 0.4, 1.0, 1.0] }
+                }
+            ]
+        }]
+    }))
+    .unwrap();
+    render::pipeline::render(
+        gif_spec,
+        &render::pipeline::RenderOptions::default(),
+        &|_| {},
+    )
+    .unwrap();
+    let gif_bytes = std::fs::read(&gif_path).unwrap();
+    assert!(
+        gif_bytes.starts_with(b"GIF89a"),
+        "expected valid GIF89a header"
+    );
+
+    // 3. Hardware-encoded H.264 .mp4 on macOS (h264_videotoolbox).
+    #[cfg(target_os = "macos")]
+    {
+        let hw_mp4 = out_dir.join("hw.mp4");
+        let hw_spec = render::pipeline::finalize_spec(serde_json::json!({
+            "version": "1.0",
+            "output": {
+                "path": hw_mp4.to_string_lossy(),
+                "encode": { "hw": true, "crf": 26 }
+            },
+            "composition": { "width": 128, "height": 128, "fps": 15, "duration": 0.4 },
+            "assets": {},
+            "tracks": [{
+                "id": "main",
+                "clips": [{
+                    "id": "s",
+                    "type": "solid",
+                    "duration": 0.4,
+                    "solid_params": { "color": [0.3, 0.5, 0.9, 1.0] }
+                }]
+            }]
+        }))
+        .unwrap();
+        render::pipeline::render(
+            hw_spec,
+            &render::pipeline::RenderOptions::default(),
+            &|_| {},
+        )
+        .unwrap();
+        assert!(
+            std::fs::metadata(&hw_mp4).unwrap().len() > 0,
+            "VideoToolbox .mp4 should be non-empty"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&out_dir);
+}

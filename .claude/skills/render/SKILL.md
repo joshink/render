@@ -70,9 +70,11 @@ pow min max clamp`.
 
 ## Iterating
 
-- **Still-frame preview**: any non-`.mp4` output renders a single frame at `--at`
-  (default `t = 0`). Combine `--at <sec> -o frame.png --watch` for fast live
-  iteration without encoding the whole MP4.
+- **Output formats**: `.mp4`/`mux://` (H.264 + AAC; opt in to hardware H.264
+  with `encode.hw: true`), `.mov` (ProRes 4444 with straight alpha), `.webm`
+  (VP9 with straight alpha + Opus), `.gif` (palette-transparent loop), or any
+  image extension (`.png`, `.jpg`) for a single still frame at `--at` (default
+  `t = 0`). Combine `--at <sec> -o frame.png --watch` for fast live iteration.
 - **Discover shaders**: `render shaders` (or `render shaders --json`) lists all
   built-in and `-I` shaders with their reflected parameter names and defaults.
 - **`--debug ./debug`** writes `logs.txt`, `review.json`, and spot-check PNGs
@@ -136,5 +138,6 @@ curl -N localhost:8080/render/<id>/events
 - GPU readback rows are 256-byte aligned and must be unpadded on CPU.
 - Uniform structs require std140 16-byte alignment (`#[repr(C)]`, explicit
   padding, `bytemuck::Pod`).
-- Shaders compile lazily per spec and built-in library pipelines cache per
-  worker thread alongside the GPU device.
+- GPU passes for each frame batch into one `CommandEncoder` via dynamic-offset
+  uniform slots (256 KiB slab) and pipe frames to FFmpeg on a bounded async
+  writer thread.

@@ -3,8 +3,9 @@
 Headless, GPU-accelerated video and image composition engine in Rust.
 
 `render` takes a single declarative JSON or KDL specification — tracks, clips,
-effects, transitions, text layouts, and audio — and renders a PNG/JPG still or
-an H.264/AAC MP4 using WebGPU (`wgpu`) compute shaders.
+effects, transitions, text layouts, and audio — and renders PNG/JPG stills,
+H.264/AAC `.mp4` (software or hardware-encoded), alpha-preserving ProRes 4444
+`.mov` and VP9 `.webm`, or animated `.gif` using WebGPU (`wgpu`) compute shaders.
 
 > Experimental / educational codebase; not hardened for untrusted multi-tenant
 > workloads or arbitrary untrusted WGSL shaders.
@@ -297,12 +298,13 @@ audio_track "music" start=0.0 volume=0.8 {
 
 [SPEC.md §3.11](./SPEC.md#311-audio-tracks) · [KDL.md](./KDL.md#audio--presets)
 
-### Remote I/O
+### Remote I/O & output formats
 
 `http(s)://` asset downloads cached with LRU eviction (`RENDER_CACHE_DIR`,
-`RENDER_CACHE_MAX_BYTES`, `RENDER_MAX_DOWNLOAD_BYTES`). Outputs write to local
-disk, `s3://`, `gs://`, `mux://`, or signed `http(s)://` PUT URLs, with optional
-H.264 encode caps.
+`RENDER_CACHE_MAX_BYTES`, `RENDER_MAX_DOWNLOAD_BYTES`). Outputs write `.mp4`
+(with optional `hw` hardware encoding), alpha-preserving `.mov` (ProRes 4444)
+and `.webm` (VP9), animated `.gif`, or `.png`/`.jpg` stills to local disk,
+`s3://`, `gs://`, `mux://`, or signed `http(s)://` PUT URLs.
 
 ```kdl
 image "bg" path="https://example.com/bg.jpg"

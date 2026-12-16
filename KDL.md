@@ -48,12 +48,14 @@ track "main" {
 ```kdl
 output "s3://bucket/out.mp4" {
     credentials key="AKIA..." secret="..." region="us-east-1"
-    encode crf=28 preset="slow" max_bitrate="12M"
+    encode crf=28 preset="slow" max_bitrate="12M" hw=#false
 }
 ```
 
 `path` may be passed either as the argument to `output` or as a `path "..."`
-child node. `credentials` and `encode` are optional (see [SPEC.md §3.2](./SPEC.md#32-output)).
+child node. Output format follows the extension (`.mp4`, `.mov` ProRes 4444
+with alpha, `.webm` VP9 with alpha, `.gif`, or still `.png`/`.jpg`).
+`credentials` and `encode` are optional (see [SPEC.md §3.2](./SPEC.md#32-output)).
 
 ## Clips
 

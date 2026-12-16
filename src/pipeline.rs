@@ -13,7 +13,8 @@
 use crate::config::*;
 use crate::download::fetch_remote_url;
 use crate::engine::{
-    CompiledShader, EngineParams, RenderContext, RenderTexture, Timeline, TransitionEngineParams,
+    CompiledShader, RenderContext, RenderTexture, Timeline, CUSTOM_PARAMS_BUFFER_SIZE,
+    UNIFORM_SLAB_SIZE,
 };
 use crate::error::{RenderError, Result};
 use crate::eval::{reset_expression_warnings, sort_value_keyframes};
@@ -751,8 +752,6 @@ fn init_gpu() -> Result<GpuState> {
 
 // ─── GPU resources ────────────────────────────────────────────────────────────
 
-const CUSTOM_PARAMS_BUFFER_SIZE: u64 = 1024;
-
 struct GpuResources {
     texture_a: RenderTexture,
     texture_b: RenderTexture,
@@ -764,11 +763,9 @@ struct GpuResources {
     feedback_texture_b: RenderTexture,
     text_scratch_texture: RenderTexture,
     transparent_texture: RenderTexture,
-    compositor_params_buffer: wgpu::Buffer,
-    engine_params_buffer: wgpu::Buffer,
-    custom_params_buffer: wgpu::Buffer,
-    transition_engine_params_buffer: wgpu::Buffer,
-    transition_custom_params_buffer: wgpu::Buffer,
+    uniform_buffer: wgpu::Buffer,
+    uniform_buffer_size: usize,
+    uniform_alignment: usize,
     readback_buffer: wgpu::Buffer,
     bytes_per_row: u32,
     texture_size: wgpu::Extent3d,
@@ -888,37 +885,10 @@ fn create_gpu_resources(
         mapped_at_creation: false,
     });
 
-    let compositor_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Compositor Params Buffer"),
-        size: std::mem::size_of::<CompositorParams>() as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-
-    let engine_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Engine Params Buffer"),
-        size: std::mem::size_of::<EngineParams>() as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-
-    let custom_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Custom Params Buffer"),
-        size: CUSTOM_PARAMS_BUFFER_SIZE,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-
-    let transition_engine_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Transition Engine Params Buffer"),
-        size: std::mem::size_of::<TransitionEngineParams>() as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-
-    let transition_custom_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Transition Custom Params Buffer"),
-        size: CUSTOM_PARAMS_BUFFER_SIZE,
+    let uniform_alignment = device.limits().min_uniform_buffer_offset_alignment.max(256) as usize;
+    let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Dynamic Uniform Slab Buffer"),
+        size: UNIFORM_SLAB_SIZE,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -934,11 +904,9 @@ fn create_gpu_resources(
         feedback_texture_b,
         transparent_texture,
         text_scratch_texture,
-        compositor_params_buffer,
-        engine_params_buffer,
-        custom_params_buffer,
-        transition_engine_params_buffer,
-        transition_custom_params_buffer,
+        uniform_buffer,
+        uniform_buffer_size: UNIFORM_SLAB_SIZE as usize,
+        uniform_alignment,
         readback_buffer,
         bytes_per_row,
         texture_size,
@@ -1008,14 +976,15 @@ fn storage_texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-/// Bind-group layout entry for a uniform buffer.
+/// Bind-group layout entry for a uniform buffer with dynamic offset so
+/// multiple passes in a frame share one slab buffer and one `CommandEncoder`.
 fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
+            has_dynamic_offset: true,
             min_binding_size: None,
         },
         count: None,
@@ -1372,13 +1341,15 @@ fn build_audio_clip_filter(input_idx: usize, clip: &ResolvedAudioClip) -> String
     chain
 }
 
-/// Builds the complete `ffmpeg` argument list for video encoding, including
-/// optional audio mixing via `-filter_complex`.
+/// Builds the complete `ffmpeg` argument list for animated/video encoding
+/// (`.mp4`, `.mov`, `.webm`, `.gif`), including optional audio mixing via
+/// `-filter_complex`.
 fn build_ffmpeg_args(
     spec: &RenderSpec,
     audio_clips: &[ResolvedAudioClip],
     output_path: &str,
 ) -> Vec<String> {
+    let format = spec.output.format();
     let mut ffmpeg_args = vec![
         // Errors/warnings only: progress is reported via `Progress` events,
         // and stderr is buffered for failure reporting — default-loglevel
@@ -1398,8 +1369,32 @@ fn build_ffmpeg_args(
         "-".to_string(),
     ];
 
-    if !audio_clips.is_empty() {
-        for clip in audio_clips {
+    let active_audio: &[ResolvedAudioClip] = if format.supports_audio() {
+        audio_clips
+    } else {
+        if !audio_clips.is_empty() {
+            warn!(
+                "{:?} output does not support audio; ignoring {} audio clip(s)",
+                format,
+                audio_clips.len()
+            );
+        }
+        &[]
+    };
+
+    if format == OutputFormat::Gif {
+        ffmpeg_args.push("-filter_complex".to_string());
+        ffmpeg_args.push(
+            "[0:v]split[s0][s1];[s0]palettegen=reserve_transparent=1[p];[s1][p]paletteuse=alpha_threshold=128".to_string(),
+        );
+        ffmpeg_args.push("-loop".to_string());
+        ffmpeg_args.push("0".to_string());
+        ffmpeg_args.push(output_path.to_string());
+        return ffmpeg_args;
+    }
+
+    if !active_audio.is_empty() {
+        for clip in active_audio {
             if clip.loop_audio {
                 ffmpeg_args.push("-stream_loop".to_string());
                 ffmpeg_args.push("-1".to_string());
@@ -1412,18 +1407,18 @@ fn build_ffmpeg_args(
         // asetpts re-bases the trimmed segment to PTS 0 so fades and adelay align
         // cleanly regardless of where the source was cut.
         let mut filter_complex = String::new();
-        if audio_clips.len() == 1 {
-            let chain = build_audio_clip_filter(1, &audio_clips[0]);
-            // aresample=async=1 rebases post-adelay timestamps so the mp4/aac
-            // muxer never sees non-monotonic DTS gaps.
+        if active_audio.len() == 1 {
+            let chain = build_audio_clip_filter(1, &active_audio[0]);
+            // aresample=async=1 rebases post-adelay timestamps so the muxer
+            // never sees non-monotonic DTS gaps.
             filter_complex = format!("{chain},aresample=async=1[aout]");
         } else {
-            for (idx, clip) in audio_clips.iter().enumerate() {
+            for (idx, clip) in active_audio.iter().enumerate() {
                 let input_idx = idx + 1; // 0 is video stdin
                 let chain = build_audio_clip_filter(input_idx, clip);
                 filter_complex.push_str(&format!("{chain}[a{input_idx}];"));
             }
-            for idx in 0..audio_clips.len() {
+            for idx in 0..active_audio.len() {
                 filter_complex.push_str(&format!("[a{}]", idx + 1));
             }
             // normalize=0 preserves each clip's explicit volume (without dividing
@@ -1431,7 +1426,7 @@ fn build_ffmpeg_args(
             // overlap, and aresample=async=1 keeps muxer timestamps monotonic.
             filter_complex.push_str(&format!(
                 "amix=inputs={}:normalize=0,alimiter=limit=0.98:attack=5:release=50,aresample=async=1[aout]",
-                audio_clips.len()
+                active_audio.len()
             ));
         }
 
@@ -1441,53 +1436,142 @@ fn build_ffmpeg_args(
         ffmpeg_args.push("0:v".to_string());
         ffmpeg_args.push("-map".to_string());
         ffmpeg_args.push("[aout]".to_string());
-        push_video_codec_args(&mut ffmpeg_args, spec);
+        push_video_codec_args(&mut ffmpeg_args, spec, format);
         ffmpeg_args.push("-c:a".to_string());
-        ffmpeg_args.push("aac".to_string());
+        ffmpeg_args.push(match format {
+            OutputFormat::Webm => "libopus".to_string(),
+            _ => "aac".to_string(),
+        });
         ffmpeg_args.push("-shortest".to_string());
     } else {
-        push_video_codec_args(&mut ffmpeg_args, spec);
+        push_video_codec_args(&mut ffmpeg_args, spec, format);
     }
 
     ffmpeg_args.push(output_path.to_string());
     ffmpeg_args
 }
 
-/// Pushes the H.264 encoder arguments, applying the spec's optional `encode`
-/// settings (CRF / preset / peak-bitrate cap) on top of the fixed choices.
-fn push_video_codec_args(ffmpeg_args: &mut Vec<String>, spec: &RenderSpec) {
-    ffmpeg_args.push("-c:v".to_string());
-    ffmpeg_args.push("libx264".to_string());
-    // yuv420p with even-dimension padding for the widest player support.
-    // Raw rgba input otherwise drives libx264 to yuv444p, which Safari,
-    // QuickTime, and most hardware decoders refuse to play.
-    ffmpeg_args.push("-pix_fmt".to_string());
-    ffmpeg_args.push("yuv420p".to_string());
-    // Move the moov atom to the front so MP4s stream immediately in web and
-    // mobile players without waiting for a full download.
-    ffmpeg_args.push("-movflags".to_string());
-    ffmpeg_args.push("+faststart".to_string());
+/// Pushes video encoder arguments for the target [`OutputFormat`], applying
+/// optional `encode` settings (`crf`, `preset`, `max_bitrate`, `hw`).
+fn push_video_codec_args(ffmpeg_args: &mut Vec<String>, spec: &RenderSpec, format: OutputFormat) {
+    let encode = spec.output.encode();
+    match format {
+        OutputFormat::Mov => {
+            // ProRes 4444 preserves full straight alpha for NLE overlays.
+            ffmpeg_args.extend([
+                "-c:v".to_string(),
+                "prores_ks".to_string(),
+                "-profile:v".to_string(),
+                "4".to_string(),
+                "-pix_fmt".to_string(),
+                "yuva444p10le".to_string(),
+                "-vendor".to_string(),
+                "apl0".to_string(),
+                "-movflags".to_string(),
+                "+faststart".to_string(),
+            ]);
+            return;
+        }
+        OutputFormat::Webm => {
+            // VP9 with straight alpha (`-auto-alt-ref 0` is required by browsers
+            // for alpha-plane WebM decoding).
+            let crf = encode.and_then(|e| e.crf).unwrap_or(30);
+            ffmpeg_args.extend([
+                "-c:v".to_string(),
+                "libvpx-vp9".to_string(),
+                "-pix_fmt".to_string(),
+                "yuva420p".to_string(),
+                "-auto-alt-ref".to_string(),
+                "0".to_string(),
+                "-deadline".to_string(),
+                "good".to_string(),
+                "-cpu-used".to_string(),
+                "4".to_string(),
+                "-b:v".to_string(),
+                "0".to_string(),
+                "-crf".to_string(),
+                crf.to_string(),
+            ]);
+            if let Some(rate) = encode.and_then(|e| e.max_bitrate.as_deref()) {
+                if let Some(bps) = crate::config::parse_bitrate(rate) {
+                    ffmpeg_args.extend([
+                        "-maxrate".to_string(),
+                        bps.to_string(),
+                        "-bufsize".to_string(),
+                        (bps * 2).to_string(),
+                    ]);
+                }
+            }
+            return;
+        }
+        OutputFormat::Gif | OutputFormat::Image => return,
+        OutputFormat::Mp4 => {}
+    }
 
-    let Some(encode) = spec.output.encode() else {
-        return;
-    };
-    if let Some(crf) = encode.crf {
-        ffmpeg_args.push("-crf".to_string());
-        ffmpeg_args.push(crf.to_string());
+    let use_hw = encode.and_then(|e| e.hw).unwrap_or(false);
+    if use_hw {
+        #[cfg(target_os = "macos")]
+        {
+            ffmpeg_args.extend([
+                "-c:v".to_string(),
+                "h264_videotoolbox".to_string(),
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+                "-movflags".to_string(),
+                "+faststart".to_string(),
+            ]);
+            // Map x264-style CRF (0..=51, lower=better) onto VideoToolbox `-q:v`
+            // (1..=100, higher=better) when no explicit bitrate cap is provided.
+            if let Some(crf) = encode.and_then(|e| e.crf) {
+                let q = (((51u32.saturating_sub(crf as u32)) * 100) / 51).clamp(1, 100);
+                ffmpeg_args.extend(["-q:v".to_string(), q.to_string()]);
+            } else if encode.and_then(|e| e.max_bitrate.as_ref()).is_none() {
+                ffmpeg_args.extend(["-q:v".to_string(), "65".to_string()]);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            ffmpeg_args.extend([
+                "-c:v".to_string(),
+                "h264_nvenc".to_string(),
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+                "-movflags".to_string(),
+                "+faststart".to_string(),
+            ]);
+            if let Some(crf) = encode.and_then(|e| e.crf) {
+                ffmpeg_args.extend(["-cq".to_string(), crf.to_string()]);
+            }
+        }
+    } else {
+        ffmpeg_args.push("-c:v".to_string());
+        ffmpeg_args.push("libx264".to_string());
+        // yuv420p for the widest player support. Raw rgba input otherwise drives
+        // libx264 to yuv444p, which Safari, QuickTime, and hardware decoders reject.
+        ffmpeg_args.push("-pix_fmt".to_string());
+        ffmpeg_args.push("yuv420p".to_string());
+        // Move the moov atom to the front so MP4s stream immediately in web and
+        // mobile players without waiting for a full download.
+        ffmpeg_args.push("-movflags".to_string());
+        ffmpeg_args.push("+faststart".to_string());
+
+        if let Some(crf) = encode.and_then(|e| e.crf) {
+            ffmpeg_args.push("-crf".to_string());
+            ffmpeg_args.push(crf.to_string());
+        }
+        if let Some(preset) = encode.and_then(|e| e.preset.as_deref()) {
+            ffmpeg_args.push("-preset".to_string());
+            ffmpeg_args.push(preset.to_string());
+        }
     }
-    if let Some(preset) = &encode.preset {
-        ffmpeg_args.push("-preset".to_string());
-        ffmpeg_args.push(preset.clone());
-    }
-    if let Some(rate) = &encode.max_bitrate {
+
+    if let Some(rate) = encode.and_then(|e| e.max_bitrate.as_deref()) {
         // Already validated; a parse failure here would mean the spec skipped
         // validate_references, so silently dropping the cap is the safe move.
         if let Some(bps) = crate::config::parse_bitrate(rate) {
             ffmpeg_args.push("-maxrate".to_string());
             ffmpeg_args.push(bps.to_string());
-            // x264 ignores -maxrate without a VBV buffer; 2× maxrate (a two-
-            // second window at the cap) enforces the ceiling without starving
-            // individual high-complexity frames.
+            // Enforce VBV ceiling with a 2-second window at the cap.
             ffmpeg_args.push("-bufsize".to_string());
             ffmpeg_args.push((bps * 2).to_string());
         }
@@ -1527,7 +1611,10 @@ fn report_encode_stats(path: &str, spec: &RenderSpec) {
 
     let comp = &spec.composition;
     let pixels_per_sec = (comp.width as u64 * comp.height as u64 * comp.fps as u64) as f64;
-    if bits_per_sec > HIGH_BITRATE_FLOOR_BPS && bits_per_sec / pixels_per_sec > HIGH_BITRATE_BPP {
+    if spec.output.format() == OutputFormat::Mp4
+        && bits_per_sec > HIGH_BITRATE_FLOOR_BPS
+        && bits_per_sec / pixels_per_sec > HIGH_BITRATE_BPP
+    {
         warn!(
             "Output bitrate ({:.1} Mbps) is unusually high for {}x{}@{}fps — \
              per-frame noise (e.g. film_grain) defeats inter-frame compression. \
@@ -1639,11 +1726,12 @@ fn run_render_loop(
 ) -> Result<String> {
     let dest_path = spec.output.path();
     let is_remote = spec.output.is_remote();
-    let is_movie = spec.output.is_movie();
+    let output_format = spec.output.format();
+    let is_movie = output_format.is_animated();
 
     let render_output_path = if is_remote {
         let temp_dir = std::env::temp_dir();
-        let ext = if is_movie { "mp4" } else { "png" };
+        let ext = output_format.extension();
         let temp_file = temp_dir.join(format!("render_output_{}.{}", uuid::Uuid::new_v4(), ext));
         temp_file.to_string_lossy().to_string()
     } else {
@@ -1664,7 +1752,7 @@ fn run_render_loop(
     };
 
     if is_movie {
-        info!("Rendering video...");
+        info!("Rendering {:?} output...", output_format);
         let fps = spec.composition.fps;
         let num_frames = (spec.composition.duration * fps as f32).round() as u32;
 
@@ -1691,8 +1779,24 @@ fn run_render_loop(
                 buf
             })
         });
+
+        // Bounded writer thread overlaps CPU alpha premultiplication and FFmpeg
+        // pipe writes with GPU rendering of the next frame while capping RAM.
+        let needs_premultiply = !output_format.preserves_alpha();
+        let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+        let writer_handle = std::thread::spawn(move || -> std::io::Result<()> {
+            while let Ok(mut pixels) = frame_rx.recv() {
+                if needs_premultiply {
+                    premultiply_alpha_on_black(&mut pixels);
+                }
+                ffmpeg_stdin.write_all(&pixels)?;
+            }
+            drop(ffmpeg_stdin);
+            Ok(())
+        });
         *save_dur += save_start_inst.elapsed();
 
+        let mut loop_error: Option<RenderError> = None;
         for frame in 0..num_frames {
             let time = frame as f32 / fps as f32;
             progress(Progress::Rendering {
@@ -1701,7 +1805,13 @@ fn run_render_loop(
             });
 
             let frame_render_start = Instant::now();
-            let mut unpadded_pixels = render_frame(time)?;
+            let unpadded_pixels = match render_frame(time) {
+                Ok(px) => px,
+                Err(e) => {
+                    loop_error = Some(e);
+                    break;
+                }
+            };
             *render_dur += frame_render_start.elapsed();
 
             if let Some(ref run_dir) = opts.debug_run_dir {
@@ -1709,31 +1819,44 @@ fn run_render_loop(
                     let frame_save_path = run_dir
                         .join("frames")
                         .join(format!("frame_{:04}.png", frame));
-                    image::save_buffer(
+                    if let Err(e) = image::save_buffer(
                         &frame_save_path,
                         &unpadded_pixels,
                         spec.composition.width,
                         spec.composition.height,
                         image::ExtendedColorType::Rgba8,
-                    )
-                    .map_err(|e| {
-                        RenderError::Encode(format!("Failed to save debug spot check frame: {}", e))
-                    })?;
+                    ) {
+                        loop_error = Some(RenderError::Encode(format!(
+                            "Failed to save debug spot check frame: {}",
+                            e
+                        )));
+                        break;
+                    }
                     info!("Exported debug frame {} to {:?}", frame, frame_save_path);
                 }
             }
 
-            premultiply_alpha_on_black(&mut unpadded_pixels);
-
             let frame_save_start = Instant::now();
-            ffmpeg_stdin
-                .write_all(&unpadded_pixels)
-                .map_err(|e| RenderError::io("Failed to write raw frame to ffmpeg", e))?;
+            if frame_tx.send(unpadded_pixels).is_err() {
+                // Writer thread exited early (typically because ffmpeg closed
+                // stdin on error); stop rendering and surface ffmpeg's stderr.
+                *save_dur += frame_save_start.elapsed();
+                break;
+            }
             *save_dur += frame_save_start.elapsed();
         }
 
         let finish_save_start = Instant::now();
-        std::mem::drop(ffmpeg_stdin);
+        drop(frame_tx);
+        let writer_result = writer_handle
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("ffmpeg writer thread panicked")));
+
+        if let Some(err) = loop_error {
+            // Render failed before reaching EOF; ChildGuard cleans up ffmpeg.
+            return Err(err);
+        }
+
         let status = ffmpeg
             .wait()
             .map_err(|e| RenderError::io("Failed to wait for ffmpeg", e))?;
@@ -1750,6 +1873,7 @@ fn run_render_loop(
                 tail.join("\n")
             )));
         }
+        writer_result.map_err(|e| RenderError::io("Failed to write raw frame to ffmpeg", e))?;
         *save_dur += finish_save_start.elapsed();
         report_encode_stats(&render_output_path, spec);
     } else {
@@ -2023,11 +2147,9 @@ pub fn render(
         clip_scratch_b: gpu_res.clip_scratch_b,
         feedback_texture_a: gpu_res.feedback_texture_a,
         feedback_texture_b: gpu_res.feedback_texture_b,
-        compositor_params_buffer: gpu_res.compositor_params_buffer,
-        engine_params_buffer: gpu_res.engine_params_buffer,
-        custom_params_buffer: gpu_res.custom_params_buffer,
-        transition_engine_params_buffer: gpu_res.transition_engine_params_buffer,
-        transition_custom_params_buffer: gpu_res.transition_custom_params_buffer,
+        uniform_buffer: gpu_res.uniform_buffer,
+        uniform_buffer_size: gpu_res.uniform_buffer_size,
+        uniform_alignment: gpu_res.uniform_alignment,
         compositor_pipeline: p_set.compositor_pipeline,
         compositor_bind_group_layout: p_set.compositor_bind_group_layout,
         custom_shader_pipelines: p_set.custom_shader_pipelines,
@@ -2226,6 +2348,75 @@ mod tests {
                 !args.iter().any(|a| a == flag),
                 "unexpected {flag} in default args"
             );
+        }
+    }
+
+    #[test]
+    fn ffmpeg_args_support_mov_webm_gif_and_hw_h264() {
+        fn value_after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+            args.iter()
+                .rposition(|a| a == flag)
+                .map(|i| args[i + 1].as_str())
+        }
+
+        // ProRes 4444 .mov with alpha
+        let mov_spec = minimal_spec(serde_json::json!("overlay.mov"));
+        assert!(mov_spec.output.format().preserves_alpha());
+        let mov_args = build_ffmpeg_args(&mov_spec, &[], "overlay.mov");
+        assert_eq!(value_after(&mov_args, "-c:v"), Some("prores_ks"));
+        assert_eq!(value_after(&mov_args, "-pix_fmt"), Some("yuva444p10le"));
+        assert_eq!(value_after(&mov_args, "-profile:v"), Some("4"));
+
+        // VP9 .webm with alpha + opus audio
+        let webm_spec = minimal_spec(serde_json::json!({
+            "path": "clip.webm",
+            "encode": { "crf": 24 }
+        }));
+        assert!(webm_spec.output.format().preserves_alpha());
+        let webm_args = build_ffmpeg_args(
+            &webm_spec,
+            &[ResolvedAudioClip {
+                path: "bgm.m4a".to_string(),
+                start: 0.0,
+                duration: 1.0,
+                trim_start: 0.0,
+                volume: 1.0,
+                fade_in: 0.0,
+                fade_out: 0.0,
+                loop_audio: false,
+            }],
+            "clip.webm",
+        );
+        assert_eq!(value_after(&webm_args, "-c:v"), Some("libvpx-vp9"));
+        assert_eq!(value_after(&webm_args, "-pix_fmt"), Some("yuva420p"));
+        assert_eq!(value_after(&webm_args, "-auto-alt-ref"), Some("0"));
+        assert_eq!(value_after(&webm_args, "-crf"), Some("24"));
+        assert_eq!(value_after(&webm_args, "-c:a"), Some("libopus"));
+
+        // Animated .gif with transparency palette
+        let gif_spec = minimal_spec(serde_json::json!("loop.gif"));
+        assert!(gif_spec.output.format().preserves_alpha());
+        assert!(!gif_spec.output.format().supports_audio());
+        let gif_args = build_ffmpeg_args(&gif_spec, &[], "loop.gif");
+        let fc = value_after(&gif_args, "-filter_complex").unwrap();
+        assert!(fc.contains("palettegen=reserve_transparent=1"), "{fc}");
+        assert!(fc.contains("paletteuse"), "{fc}");
+
+        // Hardware H.264 .mp4
+        let hw_spec = minimal_spec(serde_json::json!({
+            "path": "fast.mp4",
+            "encode": { "hw": true, "crf": 25 }
+        }));
+        let hw_args = build_ffmpeg_args(&hw_spec, &[], "fast.mp4");
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(value_after(&hw_args, "-c:v"), Some("h264_videotoolbox"));
+            assert!(value_after(&hw_args, "-q:v").is_some());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(value_after(&hw_args, "-c:v"), Some("h264_nvenc"));
+            assert_eq!(value_after(&hw_args, "-cq"), Some("25"));
         }
     }
 

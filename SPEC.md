@@ -129,10 +129,13 @@ Schemes and credential lookup order (spec `credentials` → CLI flags → env va
 | `http://`, `https://` | Signed-URL HTTP `PUT`. |
 | `mux://...` | Mux Direct Upload API. `key` = token ID, `secret` = token secret; env: `MUX_TOKEN_ID`, `MUX_TOKEN_SECRET`. Always encodes video; returns Mux asset ID (or `upload:<id>` if still pending) on `stdout` / job `output`. |
 
-Format is chosen from `path` (ignoring query strings): `.mp4` or `mux://`
-renders video (with `-movflags +faststart` for progressive streaming); any other
-extension (`.png`, `.jpg`, …) renders a single still frame at `--at` (default
-`t = 0`).
+Format is chosen from `path` (ignoring query strings):
+
+- `.mp4` or `mux://` — H.264 (`libx264`, or hardware encoder when `encode.hw: true`), `yuv420p`, `-movflags +faststart`, AAC audio (opaque; alpha flattened onto black).
+- `.mov` — Apple ProRes 4444 (`prores_ks -profile:v 4 -pix_fmt yuva444p10le`), `+faststart`, AAC audio, preserves straight alpha for NLE overlays.
+- `.webm` — VP9 (`libvpx-vp9 -pix_fmt yuva420p`), Opus audio, preserves straight alpha for web overlays.
+- `.gif` — animated GIF with transparent palette (`palettegen`/`paletteuse`), loops forever (audio ignored).
+- Any other extension (`.png`, `.jpg`, …) — single still frame at `--at` (default `t = 0`).
 
 #### Encode Settings
 
@@ -140,9 +143,10 @@ All fields are optional (defaults: x264 CRF 23, preset `medium`, uncapped):
 
 | Field | Type | Validation | Description |
 | :--- | :--- | :--- | :--- |
-| `crf` | int | `0..=51` | Constant Rate Factor (lower = higher quality / larger file). |
-| `preset` | string | x264 preset name | `ultrafast`, `superfast`, `veryfast`, `faster`, `fast`, `medium`, `slow`, `slower`, `veryslow`, `placebo`. |
+| `crf` | int | `0..=51` | Constant Rate Factor (lower = higher quality / larger file; also applies to `.webm` VP9 and maps to `-q:v` / `-cq` when `hw: true`). |
+| `preset` | string | x264 preset name | `ultrafast`, `superfast`, `veryfast`, `faster`, `fast`, `medium`, `slow`, `slower`, `veryslow`, `placebo` (software `.mp4` only). |
 | `max_bitrate` | string | positive number + optional `k`/`M` | Peak bitrate cap (`-maxrate` with 2× `-bufsize`), e.g. `"12M"`, `"8000k"`. |
+| `hw` | bool | `true` / `false` | Opt in to platform hardware H.264 encoding (`h264_videotoolbox` on macOS, `h264_nvenc` on Linux/Windows) for `.mp4`. |
 
 Per-frame noise effects (`film_grain`, animated dithering) defeat H.264
 inter-frame compression and can produce very large files; cap them with `crf`

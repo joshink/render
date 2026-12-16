@@ -137,6 +137,51 @@ pub enum OutputConfig {
 /// validation, and the CLI's mux handling.
 pub const REMOTE_SCHEMES: [&str; 5] = ["s3://", "gs://", "mux://", "http://", "https://"];
 
+/// Resolved output container / encoding mode inferred from the output path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputFormat {
+    Mp4,
+    Mov,
+    Webm,
+    Gif,
+    Image,
+}
+
+impl OutputFormat {
+    /// True for multi-frame animated/video outputs encoded via FFmpeg.
+    pub fn is_animated(self) -> bool {
+        !matches!(self, OutputFormat::Image)
+    }
+
+    /// True when the encoded format retains straight alpha rather than
+    /// discarding it (so frames should NOT be premultiplied onto black).
+    pub fn preserves_alpha(self) -> bool {
+        matches!(
+            self,
+            OutputFormat::Mov | OutputFormat::Webm | OutputFormat::Gif | OutputFormat::Image
+        )
+    }
+
+    /// True when the container supports muxing audio tracks.
+    pub fn supports_audio(self) -> bool {
+        matches!(
+            self,
+            OutputFormat::Mp4 | OutputFormat::Mov | OutputFormat::Webm
+        )
+    }
+
+    /// Default file extension used for temporary local staging before upload.
+    pub fn extension(self) -> &'static str {
+        match self {
+            OutputFormat::Mp4 => "mp4",
+            OutputFormat::Mov => "mov",
+            OutputFormat::Webm => "webm",
+            OutputFormat::Gif => "gif",
+            OutputFormat::Image => "png",
+        }
+    }
+}
+
 impl OutputConfig {
     pub fn path(&self) -> &str {
         match self {
@@ -176,10 +221,28 @@ impl OutputConfig {
         self.path().starts_with("mux://")
     }
 
-    /// True when the render produces a video. Mux only ingests video, so a
-    /// `mux://` destination always implies an `.mp4` render.
+    /// Infers the output format from the destination path (or `mux://`).
+    pub fn format(&self) -> OutputFormat {
+        if self.is_mux() {
+            return OutputFormat::Mp4;
+        }
+        let lower = self.clean_path().to_ascii_lowercase();
+        if lower.ends_with(".mp4") {
+            OutputFormat::Mp4
+        } else if lower.ends_with(".mov") {
+            OutputFormat::Mov
+        } else if lower.ends_with(".webm") {
+            OutputFormat::Webm
+        } else if lower.ends_with(".gif") {
+            OutputFormat::Gif
+        } else {
+            OutputFormat::Image
+        }
+    }
+
+    /// True when the render produces a multi-frame video/animation via FFmpeg.
     pub fn is_movie(&self) -> bool {
-        self.is_mux() || self.clean_path().ends_with(".mp4")
+        self.format().is_animated()
     }
 }
 
@@ -190,18 +253,22 @@ pub struct OutputCredentials {
     pub region: Option<String>,
 }
 
-/// H.264 encode settings for `.mp4` output. Every field is optional; absent
-/// fields keep x264's defaults (CRF 23, preset "medium", no bitrate cap).
-/// Ignored for still-image output.
+/// Video encode settings (primarily H.264 `.mp4`, plus `.webm` CRF/bitrate).
+/// Every field is optional; absent fields keep codec defaults. Ignored for
+/// still-image output.
 #[derive(Deserialize, Debug, Clone, Default)]
 pub struct EncodeConfig {
-    /// x264 Constant Rate Factor: 0 (lossless) – 51 (worst), default 23.
+    /// Constant Rate Factor: 0 (lossless) – 51 (worst), default 23 for x264.
     pub crf: Option<u8>,
     /// x264 speed/compression preset (`ultrafast` … `veryslow`, `placebo`).
     pub preset: Option<String>,
     /// Peak-bitrate cap, e.g. `"12M"` or `"8000k"`; a bare number is bits/s.
     /// Becomes ffmpeg `-maxrate` with a 2× `-bufsize` VBV window.
     pub max_bitrate: Option<String>,
+    /// Opt in to platform hardware H.264 encoding (`h264_videotoolbox` on
+    /// macOS, `h264_nvenc` on Linux/Windows) for `.mp4` output.
+    #[serde(default)]
+    pub hw: Option<bool>,
 }
 
 const X264_PRESETS: [&str; 10] = [

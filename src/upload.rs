@@ -59,11 +59,18 @@ pub fn upload_signed_url(local_path: &str, url: &str) -> Result<()> {
     let file = File::open(local_path)
         .map_err(|e| RenderError::io(format!("Failed to open local file {}", local_path), e))?;
 
-    let content_type = if local_path.ends_with(".mp4") {
+    let lower_path = local_path.to_ascii_lowercase();
+    let content_type = if lower_path.ends_with(".mp4") {
         "video/mp4"
-    } else if local_path.ends_with(".png") {
+    } else if lower_path.ends_with(".mov") {
+        "video/quicktime"
+    } else if lower_path.ends_with(".webm") {
+        "video/webm"
+    } else if lower_path.ends_with(".gif") {
+        "image/gif"
+    } else if lower_path.ends_with(".png") {
         "image/png"
-    } else if local_path.ends_with(".jpg") || local_path.ends_with(".jpeg") {
+    } else if lower_path.ends_with(".jpg") || lower_path.ends_with(".jpeg") {
         "image/jpeg"
     } else {
         "application/octet-stream"
