@@ -207,6 +207,9 @@ struct VideoStream {
     stdout: Option<ChildStdout>,
     current_idx: Option<u64>,
     current_frame: Vec<u8>,
+    /// Separate decode scratch buffer so a truncated trailing read at EOF
+    /// can never partially overwrite the previously valid `current_frame`.
+    scratch_frame: Vec<u8>,
     eof: bool,
     last_used_seq: u64,
 }
@@ -221,17 +224,18 @@ impl VideoStream {
             stdout: None,
             current_idx: None,
             current_frame: vec![0u8; frame_bytes],
+            scratch_frame: vec![0u8; frame_bytes],
             eof: false,
             last_used_seq: 0,
         }
     }
 
     fn spawn_at(&mut self, start_idx: u64) -> Result<()> {
-        // Drop any previous process cleanly first.
+        // Drop any previous process cleanly first while preserving
+        // `current_idx` / `current_frame` until a new frame actually decodes.
         self.stdout = None;
         self.child = None;
         self.eof = false;
-        self.current_idx = None;
 
         let seek_secs = start_idx as f64 / self.fps as f64;
         let mut cmd = Command::new("ffmpeg");
@@ -255,7 +259,9 @@ impl VideoStream {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            // Discard stderr instead of piping unread bytes (an unread pipe
+            // deadlocks ffmpeg if decode warnings exceed the OS pipe buffer).
+            .stderr(Stdio::null());
 
         let spawned = cmd.spawn().map_err(|e| {
             RenderError::io(
@@ -283,18 +289,20 @@ impl VideoStream {
         Ok(())
     }
 
-    /// Reads the next full RGBA frame from the open pipe. Returns `Ok(true)` if
-    /// a frame was read, `Ok(false)` on clean EOF.
+    /// Reads the next full RGBA frame from the open pipe into `scratch_frame`
+    /// and swaps it into `current_frame` only once all bytes arrive. Returns
+    /// `Ok(true)` if a full frame was read, `Ok(false)` on clean EOF.
     fn read_next_frame(&mut self) -> Result<bool> {
         let Some(ref mut stdout) = self.stdout else {
             return Ok(false);
         };
-        let frame_len = self.current_frame.len();
+        let frame_len = self.scratch_frame.len();
         let mut read_total = 0usize;
         while read_total < frame_len {
-            match stdout.read(&mut self.current_frame[read_total..]) {
+            match stdout.read(&mut self.scratch_frame[read_total..]) {
                 Ok(0) => {
-                    // Clean EOF (no more frames in source video).
+                    // Clean EOF (no more frames in source video). `current_frame`
+                    // remains untouched so the last complete frame stays valid.
                     self.eof = true;
                     self.stdout = None;
                     self.child = None;
@@ -321,6 +329,7 @@ impl VideoStream {
                 }
             }
         }
+        std::mem::swap(&mut self.current_frame, &mut self.scratch_frame);
         Ok(true)
     }
 
@@ -358,12 +367,9 @@ impl VideoStream {
             return Ok((&self.current_frame, target_idx));
         }
 
-        // Seeking past the end of the source file yielded 0 frames. If we
-        // already held a valid frame, keep it; otherwise retry from t=0 (or
-        // near the known duration) so short clips/still images still render.
-        if let Some(cur) = self.current_idx {
-            return Ok((&self.current_frame, cur));
-        }
+        // Seeking past EOF yielded 0 frames. Try the video's actual tail frame
+        // (`fallback_idx`) first so a jump past EOF holds the true final frame
+        // (and `self.eof = true` accurately marks that no frames exist past it).
         let fallback_idx = self
             .info
             .duration_secs
@@ -373,13 +379,23 @@ impl VideoStream {
             self.spawn_at(fallback_idx)?;
             if self.read_next_frame()? {
                 self.current_idx = Some(fallback_idx);
+                self.eof = true;
                 return Ok((&self.current_frame, fallback_idx));
             }
         }
+
+        // If we already held a valid frame from earlier, keep it without
+        // marking `self.eof` (earlier `cur` may not be the true end of file).
+        if let Some(cur) = self.current_idx {
+            self.eof = false;
+            return Ok((&self.current_frame, cur));
+        }
+
         if fallback_idx != 0 {
             self.spawn_at(0)?;
             if self.read_next_frame()? {
                 self.current_idx = Some(0);
+                self.eof = true;
                 return Ok((&self.current_frame, 0));
             }
         }
@@ -523,5 +539,92 @@ mod tests {
         let json = r#"{ "streams": [], "format": { "duration": "3.0" } }"#;
         let err = parse_ffprobe_json(Path::new("audio.m4a"), json).unwrap_err();
         assert!(err.to_string().contains("No video stream found"));
+    }
+
+    #[test]
+    fn video_pool_evicts_lru_stream_past_cap_and_holds_eof_frame() {
+        // Requires ffmpeg/ffprobe on PATH (skip gracefully only if absent).
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("render_vpool_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vid_path = dir.join("tiny.mp4");
+
+        // 0..1s red, 1..2s blue at 30 fps (60 frames total, 16x16).
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=16x16:d=1:r=30",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=16x16:d=1:r=30",
+                "-filter_complex",
+                "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+                "-map",
+                "[v]",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&vid_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let info = probe_video(&vid_path).unwrap();
+        let mut assets = HashMap::new();
+        assets.insert("v".to_string(), info);
+        let mut pool = VideoPool::new(assets, 30);
+
+        // 1. Seek near start -> red frame.
+        let (_, _, px_start) = pool
+            .fetch_frame_if_changed("s0", "v", 0.1)
+            .unwrap()
+            .expect("initial fetch should upload");
+        assert!(px_start[0] > 200 && px_start[2] < 40, "expected red");
+
+        // 2. Large forward jump (> MAX_SEQUENTIAL_SKIP = 60 frames) past EOF ->
+        //    must land on the blue tail frame and hold it on subsequent EOF reads.
+        let (_, _, px_eof) = pool
+            .fetch_frame_if_changed("s0", "v", 5.0)
+            .unwrap()
+            .expect("jump past EOF should decode tail frame");
+        assert!(
+            px_eof[2] > 200 && px_eof[0] < 40,
+            "expected blue tail frame past EOF"
+        );
+        assert!(
+            pool.fetch_frame_if_changed("s0", "v", 6.0)
+                .unwrap()
+                .is_none(),
+            "subsequent read past EOF should hold tail frame without re-uploading"
+        );
+
+        // 3. Backward seek to 0.5s -> red frame (fresh ffmpeg respawn).
+        let (_, _, px_red_back) = pool
+            .fetch_frame_if_changed("s0", "v", 0.5)
+            .unwrap()
+            .expect("backward seek to earlier frame should upload");
+        assert!(
+            px_red_back[0] > 200 && px_red_back[2] < 40,
+            "expected red after backward seek"
+        );
+
+        // 4. Open more than MAX_OPEN_STREAMS distinct keys -> LRU eviction caps stream count.
+        for i in 0..(MAX_OPEN_STREAMS + 3) {
+            let key = format!("stream_{i}");
+            let _ = pool.fetch_frame_if_changed(&key, "v", 0.2).unwrap();
+            assert!(pool.streams.len() <= MAX_OPEN_STREAMS);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

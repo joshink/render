@@ -513,6 +513,21 @@ fn load_asset_images(spec: &RenderSpec) -> Result<HashMap<String, image::RgbaIma
     Ok(cpu_images)
 }
 
+/// Collects asset IDs referenced inside a parameter map (e.g. `depth_map`).
+fn collect_param_asset_refs(
+    params: &HashMap<String, serde_json::Value>,
+    assets: &HashMap<String, Asset>,
+    out: &mut HashSet<String>,
+) {
+    for val in params.values() {
+        if let Some(s) = val.as_str() {
+            if assets.contains_key(s) {
+                out.insert(s.to_string());
+            }
+        }
+    }
+}
+
 /// Probes every visually referenced `Asset::Video` via `ffprobe` so the engine
 /// knows its display dimensions up front and can allocate matching GPU textures.
 /// Video assets referenced exclusively by `audio_tracks` are skipped.
@@ -523,15 +538,21 @@ fn probe_video_assets(spec: &RenderSpec) -> Result<HashMap<String, VideoInfo>> {
             if let Some(ref asset_id) = clip.asset {
                 visually_referenced.insert(asset_id.clone());
             }
+            if let Some(ref params) = clip.params {
+                collect_param_asset_refs(params, &spec.assets, &mut visually_referenced);
+            }
             for effect in &clip.effects {
                 if let Some(ref params) = effect.params {
-                    for val in params.values() {
-                        if let Some(s) = val.as_str() {
-                            if spec.assets.contains_key(s) {
-                                visually_referenced.insert(s.to_string());
-                            }
-                        }
-                    }
+                    collect_param_asset_refs(params, &spec.assets, &mut visually_referenced);
+                }
+            }
+        }
+    }
+    if let Some(ref presets) = spec.presets {
+        for preset in presets {
+            for filter in &preset.filters {
+                if let Some(ref params) = filter.params {
+                    collect_param_asset_refs(params, &spec.assets, &mut visually_referenced);
                 }
             }
         }
