@@ -161,7 +161,7 @@ Discriminated by `type`:
 | `type` | Fields | Notes |
 | :--- | :--- | :--- |
 | `image` | `path` | Still image. |
-| `video` | `path` | Sampled as a still image on visual tracks; full audio works on `audio_tracks`. |
+| `video` | `path` | Decoded frame-by-frame via `ffmpeg`/`ffprobe` (respecting `trim_start` and display-matrix rotation); audio is usable via `audio_tracks`. |
 | `audio` | `path` | Audio source for `audio_tracks`. |
 | `shader` | `path` | `.wgsl` file compiled as an effect or transition shader keyed by asset id. |
 | `lut` | `path` | `.cube` (1D or 3D) or HALD CLUT image for the `lut` effect. |

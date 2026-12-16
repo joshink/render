@@ -1073,3 +1073,192 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
     let _ = std::fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn test_video_asset_decoding_trim_start_and_transition() {
+    let out_dir =
+        std::env::temp_dir().join(format!("render_video_decode_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    // Synthesize a 2-second 64x64 test video: 0..1s bright red, 1..2s bright blue.
+    let src_video = out_dir.join("red_then_blue.mp4");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=64x64:d=1:r=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=64x64:d=1:r=30",
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&src_video)
+        .status()
+        .expect("ffmpeg must be installed for video integration test");
+    assert!(status.success(), "failed to synthesize test video");
+
+    // 1. Render full 2s playback to MP4 and verify frame progression (red -> blue).
+    let out_mp4 = out_dir.join("played.mp4");
+    let play_spec = render::pipeline::finalize_spec(serde_json::json!({
+        "version": "1.0",
+        "output": out_mp4.to_string_lossy(),
+        "composition": { "width": 64, "height": 64, "fps": 30, "duration": 2.0 },
+        "assets": {
+            "vid": { "type": "video", "path": src_video.to_string_lossy() }
+        },
+        "tracks": [{
+            "id": "main",
+            "clips": [{
+                "id": "c1",
+                "type": "media",
+                "asset": "vid",
+                "duration": 2.0,
+                "scale_mode": "fill"
+            }]
+        }]
+    }))
+    .unwrap();
+    render::pipeline::render(
+        play_spec,
+        &render::pipeline::RenderOptions::default(),
+        &|_| {},
+    )
+    .unwrap();
+
+    let extract_pixel = |video_path: &std::path::Path, ts: &str, name: &str| -> [u8; 4] {
+        let frame_path = out_dir.join(name);
+        let st = Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-ss", ts, "-i"])
+            .arg(video_path)
+            .args(["-frames:v", "1"])
+            .arg(&frame_path)
+            .status()
+            .unwrap();
+        assert!(st.success(), "failed to extract frame at {ts}");
+        image::open(&frame_path)
+            .unwrap()
+            .to_rgba8()
+            .get_pixel(32, 32)
+            .0
+    };
+
+    let early = extract_pixel(&out_mp4, "0.25", "early.png");
+    assert!(
+        early[0] > 200 && early[2] < 40,
+        "expected red frame at t=0.25s, got {:?}",
+        early
+    );
+    let late = extract_pixel(&out_mp4, "1.50", "late.png");
+    assert!(
+        late[2] > 200 && late[0] < 40,
+        "expected blue frame at t=1.50s, got {:?}",
+        late
+    );
+
+    // 2. Render still with trim_start=1.25 -> must immediately land in blue half.
+    let trimmed_png = out_dir.join("trimmed.png");
+    let trim_spec = render::pipeline::finalize_spec(serde_json::json!({
+        "version": "1.0",
+        "output": trimmed_png.to_string_lossy(),
+        "composition": { "width": 64, "height": 64, "fps": 30, "duration": 1.0 },
+        "assets": {
+            "vid": { "type": "video", "path": src_video.to_string_lossy() }
+        },
+        "tracks": [{
+            "id": "main",
+            "clips": [{
+                "id": "trimmed",
+                "type": "media",
+                "asset": "vid",
+                "duration": 0.5,
+                "trim_start": 1.25,
+                "scale_mode": "fill"
+            }]
+        }]
+    }))
+    .unwrap();
+    render::pipeline::render(
+        trim_spec,
+        &render::pipeline::RenderOptions::default(),
+        &|_| {},
+    )
+    .unwrap();
+    let trimmed_px = image::open(&trimmed_png)
+        .unwrap()
+        .to_rgba8()
+        .get_pixel(32, 32)
+        .0;
+    assert!(
+        trimmed_px[2] > 200 && trimmed_px[0] < 40,
+        "expected blue frame with trim_start=1.25, got {:?}",
+        trimmed_px
+    );
+
+    // 3. Fade transition between two clips referencing the SAME video asset at
+    //    different trim_start offsets (red + blue -> purple midpoint).
+    let trans_mp4 = out_dir.join("transition.mp4");
+    let trans_spec = render::pipeline::finalize_spec(serde_json::json!({
+        "version": "1.0",
+        "output": trans_mp4.to_string_lossy(),
+        "composition": { "width": 64, "height": 64, "fps": 30, "duration": 1.0 },
+        "assets": {
+            "vid": { "type": "video", "path": src_video.to_string_lossy() }
+        },
+        "tracks": [{
+            "id": "main",
+            "clips": [
+                {
+                    "id": "red_half",
+                    "type": "media",
+                    "asset": "vid",
+                    "duration": 0.5,
+                    "trim_start": 0.1,
+                    "scale_mode": "fill"
+                },
+                {
+                    "id": "blue_half",
+                    "type": "media",
+                    "asset": "vid",
+                    "duration": 0.5,
+                    "trim_start": 1.2,
+                    "scale_mode": "fill"
+                }
+            ],
+            "transitions": [{
+                "id": "crossfade",
+                "type": "fade",
+                "from": "red_half",
+                "to": "blue_half",
+                "start": 0.2,
+                "duration": 0.6
+            }]
+        }]
+    }))
+    .unwrap();
+    render::pipeline::render(
+        trans_spec,
+        &render::pipeline::RenderOptions::default(),
+        &|_| {},
+    )
+    .unwrap();
+    let mid_px = extract_pixel(&trans_mp4, "0.50", "mid.png");
+    assert!(
+        mid_px[0] > 80 && mid_px[2] > 80 && mid_px[1] < 40,
+        "expected purple mid-transition blend of red+blue video slices, got {:?}",
+        mid_px
+    );
+
+    let _ = std::fs::remove_dir_all(&out_dir);
+}

@@ -91,8 +91,7 @@ pow min max clamp`.
   backmost).
 - **Transitions**: cross-blend clips on the same track (`from`/`to`); `start`
   defaults to `to.start - duration / 2`.
-- **`video` assets**: sampled as a still image on visual tracks; full audio
-  works on `audio_tracks`.
+- **`video` assets**: decoded frame-by-frame via `ffmpeg`/`ffprobe` (honoring `trim_start` and rotation metadata; holds the last frame past EOF). Audio streams work on `audio_tracks`.
 - **Bad expressions**: log one `[WARN]` per unique expression and fall back to
   the field's default. Use `pow(x, y)` (no `^` operator).
 - **Keyframe times**: relative to clip start, not absolute timeline.

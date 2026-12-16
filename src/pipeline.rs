@@ -19,6 +19,7 @@ use crate::error::{RenderError, Result};
 use crate::eval::{reset_expression_warnings, sort_value_keyframes};
 use crate::shader_layout::{parse_and_validate_wgsl, reflect_custom_params_layout};
 use crate::upload::{upload_gcs, upload_mux, upload_s3, upload_signed_url};
+use crate::video::{probe_video, ChildGuard, VideoInfo, VideoPool};
 use log::{error, info, warn};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -306,18 +307,19 @@ fn load_asset_images(spec: &RenderSpec) -> Result<HashMap<String, image::RgbaIma
     let mut cpu_images: HashMap<String, image::RgbaImage> = HashMap::new();
     for (asset_id, asset) in &spec.assets {
         match asset {
-            Asset::Image { path } | Asset::Video { path } => {
-                let img = image::open(path).map_err(|e| {
+            Asset::Image { path } => {
+                let resolved = resolve_asset_path(path);
+                let img = image::open(&resolved).map_err(|e| {
                     RenderError::Asset(format!(
-                        "Failed to load asset '{}' from {}: {}",
-                        asset_id, path, e
+                        "Failed to load asset '{}' from {:?}: {}",
+                        asset_id, resolved, e
                     ))
                 })?;
                 let img = img.to_rgba8();
                 info!(
-                    "Loaded asset '{}' from {} ({}x{})",
+                    "Loaded asset '{}' from {:?} ({}x{})",
                     asset_id,
-                    path,
+                    resolved,
                     img.width(),
                     img.height()
                 );
@@ -341,6 +343,48 @@ fn load_asset_images(spec: &RenderSpec) -> Result<HashMap<String, image::RgbaIma
         }
     }
     Ok(cpu_images)
+}
+
+/// Probes every visually referenced `Asset::Video` via `ffprobe` so the engine
+/// knows its display dimensions up front and can allocate matching GPU textures.
+/// Video assets referenced exclusively by `audio_tracks` are skipped.
+fn probe_video_assets(spec: &RenderSpec) -> Result<HashMap<String, VideoInfo>> {
+    let mut visually_referenced: HashSet<String> = HashSet::new();
+    for track in &spec.tracks {
+        for clip in &track.clips {
+            if let Some(ref asset_id) = clip.asset {
+                visually_referenced.insert(asset_id.clone());
+            }
+            for effect in &clip.effects {
+                if let Some(ref params) = effect.params {
+                    for val in params.values() {
+                        if let Some(s) = val.as_str() {
+                            if spec.assets.contains_key(s) {
+                                visually_referenced.insert(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut videos = HashMap::new();
+    for (asset_id, asset) in &spec.assets {
+        if let Asset::Video { path } = asset {
+            if !visually_referenced.contains(asset_id) {
+                continue;
+            }
+            let resolved = resolve_asset_path(path);
+            let info = probe_video(&resolved)?;
+            info!(
+                "Probed video asset '{}' from {:?} ({}x{}, duration: {:?}s)",
+                asset_id, resolved, info.width, info.height, info.duration_secs
+            );
+            videos.insert(asset_id.clone(), info);
+        }
+    }
+    Ok(videos)
 }
 
 fn load_font_assets(spec: &RenderSpec) -> Result<HashMap<String, Vec<u8>>> {
@@ -1427,47 +1471,6 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// RAII guard that reaps a spawned child process on drop (kill + wait).
-///
-/// `Child::drop` neither kills nor waits, so an early `return Err(...)`
-/// between spawn and `wait()` would otherwise leave a zombie ffmpeg behind —
-/// fatal over time in the long-lived serve mode, where enough failed jobs
-/// exhaust the PID table.
-struct ChildGuard {
-    child: Option<std::process::Child>,
-}
-
-impl ChildGuard {
-    fn new(child: std::process::Child) -> Self {
-        ChildGuard { child: Some(child) }
-    }
-
-    fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
-        self.child.as_mut().and_then(|c| c.stdin.take())
-    }
-
-    fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
-        self.child.as_mut().and_then(|c| c.stderr.take())
-    }
-
-    /// Waits for the child to exit normally, disarming the guard.
-    fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
-        self.child
-            .take()
-            .expect("ChildGuard::wait called on disarmed guard")
-            .wait()
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_render_loop(
     render_context: RenderContext,
@@ -1731,6 +1734,7 @@ pub fn render(
     progress(Progress::LoadingAssets);
     let img_load_start = Instant::now();
     let cpu_images = load_asset_images(&spec)?;
+    let video_assets = probe_video_assets(&spec)?;
     let font_assets = load_font_assets(&spec)?;
     let img_load_dur = img_load_start.elapsed();
 
@@ -1815,6 +1819,28 @@ pub fn render(
     // (potentially hundreds of MB) instead of holding them through the loop.
     drop(cpu_images);
 
+    // Allocate reusable GPU textures for visually referenced video assets;
+    // frames stream into these textures on demand during rendering.
+    for (asset_id, info) in &video_assets {
+        let tex_size = wgpu::Extent3d {
+            width: info.width,
+            height: info.height,
+            depth_or_array_layers: 1,
+        };
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(asset_id),
+            size: tex_size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        gpu_textures.insert(asset_id.clone(), RenderTexture::new(tex));
+    }
+    let video_pool = VideoPool::new(video_assets, spec.composition.fps);
+
     // ── Render loop ──────────────────────────────────────────────────────
     let mut render_dur = std::time::Duration::from_secs(0);
     let mut save_dur = std::time::Duration::from_secs(0);
@@ -1824,6 +1850,7 @@ pub fn render(
         queue,
         registry: p_set.registry,
         gpu_textures,
+        video_pool: std::cell::RefCell::new(video_pool),
         font_assets,
         transparent_texture: gpu_res.transparent_texture,
         text_scratch_texture: gpu_res.text_scratch_texture,

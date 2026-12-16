@@ -11,7 +11,9 @@ use crate::config::{
 use crate::error::{RenderError, Result};
 use crate::eval::EvalContext;
 use crate::shader_layout::{pack_shader_params, UniformStructLayout};
+use crate::video::VideoPool;
 use log::error;
+use std::cell::RefCell;
 use std::sync::Arc;
 
 /// GPU-side uniform block for custom effect shaders.
@@ -122,6 +124,7 @@ pub struct RenderContext {
     pub(crate) queue: Arc<wgpu::Queue>,
     pub(crate) registry: ShaderRegistry,
     pub(crate) gpu_textures: std::collections::HashMap<String, RenderTexture>,
+    pub(crate) video_pool: RefCell<VideoPool>,
     pub(crate) font_assets: std::collections::HashMap<String, Vec<u8>>,
     pub(crate) transparent_texture: RenderTexture,
     pub(crate) text_scratch_texture: RenderTexture,
@@ -166,7 +169,7 @@ impl RenderContext {
         if expanded_effects.is_empty() {
             match clip.clip_type {
                 ClipType::Media | ClipType::Solid => {
-                    self.composite_media_clip(clip, ctx, input, output, false);
+                    self.composite_media_clip(clip, ctx, input, output, false)?;
                 }
                 ClipType::Text => {
                     self.composite_text_clip(clip, ctx, input, output, false);
@@ -182,7 +185,7 @@ impl RenderContext {
 
         match clip.clip_type {
             ClipType::Media | ClipType::Solid => {
-                self.composite_media_clip(clip, ctx, &mut clip_in, &mut clip_out, true);
+                self.composite_media_clip(clip, ctx, &mut clip_in, &mut clip_out, true)?;
             }
             ClipType::Text => {
                 self.composite_text_clip(clip, ctx, &mut clip_in, &mut clip_out, true);
@@ -440,6 +443,39 @@ impl RenderContext {
         std::mem::swap(current_input, current_output);
     }
 
+    /// Uploads the decoded frame for a streaming `Asset::Video` into its GPU
+    /// texture when the requested `(stream_key, frame)` differs from what is
+    /// already uploaded. No-op for still images.
+    fn sync_video_texture(&self, stream_key: &str, asset_id: &str, source_time: f32) -> Result<()> {
+        let mut pool = self.video_pool.borrow_mut();
+        if let Some((width, height, rgba)) =
+            pool.fetch_frame_if_changed(stream_key, asset_id, source_time)?
+        {
+            if let Some(tex) = self.gpu_textures.get(asset_id) {
+                self.queue.write_texture(
+                    wgpu::ImageCopyTexture {
+                        texture: &tex.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    rgba,
+                    wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some(4 * width),
+                        rows_per_image: Some(height),
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Composites a media or solid-colour clip onto the current canvas.
     fn composite_media_clip<'a>(
         &self,
@@ -448,7 +484,15 @@ impl RenderContext {
         current_input: &mut &'a RenderTexture,
         current_output: &mut &'a RenderTexture,
         isolate_for_effects: bool,
-    ) {
+    ) -> Result<()> {
+        if clip.clip_type == ClipType::Media {
+            if let Some(ref asset_id) = clip.asset {
+                let stream_key = format!("clip:{}:{}", clip.id, asset_id);
+                let source_time = clip.trim_start + ctx.clip_time;
+                self.sync_video_texture(&stream_key, asset_id, source_time)?;
+            }
+        }
+
         let mut comp_params = clip.eval_compositor_params(ctx);
         if isolate_for_effects {
             comp_params.opacity = 1.0;
@@ -513,6 +557,7 @@ impl RenderContext {
             current_input,
             current_output,
         );
+        Ok(())
     }
 
     /// Composites a full-canvas layer texture onto `(current_input, current_output)`
@@ -687,8 +732,14 @@ impl RenderContext {
         self.queue
             .write_buffer(&self.custom_params_buffer, 0, &custom_params_data);
 
-        let depth_texture_ref = get_typed_asset_id_from_effect(&self.registry, effect, "depth_map")
-            .and_then(|asset_id| self.gpu_textures.get(&asset_id))
+        let depth_asset_id = get_typed_asset_id_from_effect(&self.registry, effect, "depth_map");
+        if let Some(ref asset_id) = depth_asset_id {
+            let stream_key = format!("depth:{}", asset_id);
+            self.sync_video_texture(&stream_key, asset_id, ctx.clip_time)?;
+        }
+        let depth_texture_ref = depth_asset_id
+            .as_deref()
+            .and_then(|asset_id| self.gpu_textures.get(asset_id))
             .unwrap_or(&self.transparent_texture);
 
         let lut_texture_ref = get_typed_asset_id_from_effect(&self.registry, effect, "lut")
