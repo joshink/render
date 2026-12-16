@@ -59,7 +59,9 @@ cargo test --release --test integration # end-to-end GPU & FFmpeg suite
 
 ## Showcase Demo
 
-![Nocturne showcase preview](./examples/showcase/preview.jpg)
+[![Nocturne showcase preview](./examples/showcase/preview.jpg)](./examples/showcase/demo.mp4)
+
+[Watch rendered output (`examples/showcase/demo.mp4`, 913 KB)](./examples/showcase/demo.mp4)
 
 A 10-second 720p reel in [examples/showcase/showcase.kdl](./examples/showcase/showcase.kdl)
 combining multi-track compositing, `screen` blending, a 3D `.cube` LUT, a
