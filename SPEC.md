@@ -12,11 +12,12 @@ Unless noted otherwise, numeric fields accept any [Dynamic Value](#4-dynamic-val
 
 `render` reads one declarative specification (`.json` or `.kdl`), resolves its
 assets, evaluates tracks and shaders on the GPU via `wgpu`, and writes a still
-image or H.264/AAC MP4.
+image (`.png`/`.jpg`), H.264/AAC `.mp4`, ProRes 4444 `.mov`, VP9 `.webm`, or
+animated `.gif`.
 
 ```text
 spec.json | spec.kdl ─┐
-                      ├─▶ render (wgpu) ─▶ .png / .jpg / .mp4 ─▶ local | s3:// | gs:// | mux:// | http(s):// PUT
+                      ├─▶ render (wgpu) ─▶ .png / .jpg / .mp4 / .mov / .webm / .gif ─▶ local | s3:// | gs:// | mux:// | http(s):// PUT
 assets ───────────────┘
 ```
 
@@ -95,6 +96,24 @@ Diagnostic logs write to `stderr` (and to `logs.txt` under `--debug`), keeping
 Local asset paths are checked as-is, then under `library/`, then with a leading
 `library/` or `fonts/` prefix stripped against `library/` or `library/fonts/`.
 
+### 2.6 Server HTTP API (`render serve`)
+
+| Endpoint | Behavior |
+| :--- | :--- |
+| `POST /render` | Accepts JSON (or KDL when `Content-Type` contains `kdl`). Optional completion callback via `X-Webhook-Url` header or `?webhook_url=...`. Returns `202` with `Location` and `{id, status, status_url, events_url}`, `422` on guardrail violation, or `503` (`Retry-After: 5`) when the queue is full. |
+| `GET /render/{id}` | Returns the current `JobState` snapshot (`{id, status, progress?, output?, error?}`), or `404`. |
+| `DELETE /render/{id}` | Cancels a job (`200` with `cancelled` state if queued, `202` if running, `409` if already terminal, `404` if unknown). |
+| `GET /render/{id}/events` | SSE stream (`event: status`) emitting `JobState` updates until terminal (`done`, `failed`, `cancelled`) or shutdown. |
+| `GET /healthz` | Liveness probe (`{"status":"ok"}`); always unauthenticated. |
+
+When `--api-key` (or `RENDER_API_KEY`) is set, `/render*` routes require
+`Authorization: Bearer <key>` (`401 Unauthorized` otherwise). Unless
+`--allow-private-urls` is passed, remote asset URLs, signed PUT outputs, and
+webhooks are SSRF-checked at validation and TCP connect time (blocking private,
+loopback, link-local/metadata, CGNAT, ULA, and local hosts, plus unsafe
+redirects). Terminal webhooks are delivered asynchronously by a bounded worker
+pool with retries on 5xx/transport errors.
+
 ---
 
 ## 3. Render Specification (JSON)
@@ -119,7 +138,7 @@ String path/URI, or object:
 | :--- | :--- | :--- | :--- |
 | `path` | string | yes | Destination path or URI. Must be non-empty. |
 | `credentials` | object | no | `{ "key", "secret", "region" }` (all optional). |
-| `encode` | [Encode](#encode-settings) | no | H.264 encode settings (`.mp4` / `mux://` only). |
+| `encode` | [Encode](#encode-settings) | no | Video encode settings (`.mp4`, `mux://`, and `.webm` CRF/bitrate). |
 
 Schemes and credential lookup order (spec `credentials` → CLI flags → env vars):
 

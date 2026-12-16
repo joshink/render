@@ -98,6 +98,7 @@ media "logo" 10.0 asset="logo" {
 ```
 
 - `transform` — properties or child nodes for dynamic values.
+- `corner_radius` — inline property or child node (for expressions/keyframes).
 - `fx` (alias `effects`) — each child is an effect (node name = `type`,
   `shader`/`preset` kept at effect level, remaining properties/children become `params`).
 - `params { ... }` — vector or keyframe params for a clip's `shader`/`preset`.
@@ -129,8 +130,9 @@ A `text` clip uses simple mode unless it contains a `vstack`, `hstack`,
 
 ```kdl
 // Simple mode
-text "t" 5.0 text="Ocean Voyage" font="ui" size=48 color="#FFFFFF" {
+text "t" 5.0 text="Ocean Voyage" font="ui" size=48 color="#FFFFFF" shadow_color="#000000B0" {
     axes wght=600
+    shadow_offset 0 4
 }
 
 // Layout mode
@@ -166,7 +168,7 @@ enter "rise" granularity="letter" delay=0.05 dur=0.6 easing="ease_out" {
 exit "fade" dur=0.4 { from opacity=0.0 }
 ```
 
-Aliases: `enter`/`entrance`, `from`/`start_transform`, `offset`/`position_offset`.
+Aliases: `enter`/`entrance`, `ease`/`easing`, `from`/`start_transform`, `offset`/`position_offset`.
 
 ## Dynamic Values
 

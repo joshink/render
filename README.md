@@ -26,7 +26,7 @@ H.264/AAC `.mp4` (software or hardware-encoded), alpha-preserving ProRes 4444
 
 - Rust toolchain (`rustc` / `cargo`, ≥ 1.88)
 - GPU backend: Metal (macOS), Vulkan (Linux/Windows), or DX12 (Windows)
-- `ffmpeg` on `PATH` (only required for `.mp4` output)
+- `ffmpeg` and `ffprobe` on `PATH` (required for `video` assets and animated outputs: `.mp4`, `.mov`, `.webm`, `.gif`)
 
 ### Build & Run
 
