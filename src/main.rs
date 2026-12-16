@@ -9,19 +9,111 @@ use std::time::Instant;
 
 // ─── Logging ──────────────────────────────────────────────────────────────────
 
+/// Noisy third-party crate prefixes whose default log level is dampened to
+/// `Warn` unless `RUST_LOG` explicitly raises them (or sets a global debug/trace
+/// level). Without this, `wgpu_core` prints a line per GPU submission.
+const QUIET_TARGETS: [&str; 6] = ["wgpu", "wgpu_core", "wgpu_hal", "naga", "ureq", "rustls"];
+
+struct LogFilter {
+    default_level: LevelFilter,
+    directives: Vec<(String, LevelFilter)>,
+}
+
+impl LogFilter {
+    fn from_env() -> Self {
+        let raw = std::env::var("RUST_LOG").unwrap_or_default();
+        Self::parse(&raw)
+    }
+
+    fn parse(spec: &str) -> Self {
+        let mut default_level = LevelFilter::Info;
+        let mut directives: Vec<(String, LevelFilter)> = Vec::new();
+        let mut explicit_default = false;
+
+        for part in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((target, lvl_str)) = part.split_once('=') {
+                if let Some(level) = parse_level_filter(lvl_str.trim()) {
+                    directives.push((target.trim().to_string(), level));
+                }
+            } else if let Some(level) = parse_level_filter(part) {
+                default_level = level;
+                explicit_default = true;
+            }
+        }
+
+        // Dampen noisy GPU/HTTP internals by default (unless the user asked
+        // for debug/trace globally or explicitly configured the target).
+        if !explicit_default || default_level <= LevelFilter::Info {
+            for target in QUIET_TARGETS {
+                if !directives.iter().any(|(t, _)| t == target) {
+                    directives.push((target.to_string(), LevelFilter::Warn));
+                }
+            }
+        }
+
+        // Longest target prefix wins when matching.
+        directives.sort_by_key(|b| std::cmp::Reverse(b.0.len()));
+
+        Self {
+            default_level,
+            directives,
+        }
+    }
+
+    fn max_level(&self) -> LevelFilter {
+        self.directives
+            .iter()
+            .map(|(_, lvl)| *lvl)
+            .fold(self.default_level, std::cmp::max)
+    }
+
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        let target = metadata.target();
+        for (prefix, level) in &self.directives {
+            if target == prefix
+                || (target.starts_with(prefix.as_str()) && target[prefix.len()..].starts_with("::"))
+            {
+                return metadata.level() <= *level;
+            }
+        }
+        metadata.level() <= self.default_level
+    }
+}
+
+fn parse_level_filter(s: &str) -> Option<LevelFilter> {
+    match s.to_ascii_lowercase().as_str() {
+        "off" => Some(LevelFilter::Off),
+        "error" => Some(LevelFilter::Error),
+        "warn" | "warning" => Some(LevelFilter::Warn),
+        "info" => Some(LevelFilter::Info),
+        "debug" => Some(LevelFilter::Debug),
+        "trace" => Some(LevelFilter::Trace),
+        _ => None,
+    }
+}
+
 struct DualLogger {
     file: Mutex<Option<File>>,
+    filter: std::sync::OnceLock<LogFilter>,
+}
+
+impl DualLogger {
+    fn filter(&self) -> &LogFilter {
+        self.filter.get_or_init(LogFilter::from_env)
+    }
 }
 
 impl log::Log for DualLogger {
-    fn enabled(&self, _metadata: &log::Metadata) -> bool {
-        true
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        self.filter().enabled(metadata)
     }
 
     fn log(&self, record: &log::Record) {
         if self.enabled(record.metadata()) {
             let msg = format!("[{}] {}", record.level(), record.args());
-            println!("{}", msg);
+            // Route human-readable logs to stderr so stdout stays clean for
+            // machine-readable outputs (`--emit-json`, `mux://` asset IDs).
+            eprintln!("{}", msg);
             if let Ok(mut file_guard) = self.file.lock() {
                 if let Some(ref mut file) = *file_guard {
                     let _ = writeln!(file, "{}", msg);
@@ -31,6 +123,7 @@ impl log::Log for DualLogger {
     }
 
     fn flush(&self) {
+        let _ = std::io::stderr().flush();
         if let Ok(mut file_guard) = self.file.lock() {
             if let Some(ref mut file) = *file_guard {
                 let _ = file.flush();
@@ -41,6 +134,7 @@ impl log::Log for DualLogger {
 
 static LOGGER: DualLogger = DualLogger {
     file: Mutex::new(None),
+    filter: std::sync::OnceLock::new(),
 };
 
 // ─── CLI argument parsing ─────────────────────────────────────────────────────
@@ -48,7 +142,7 @@ static LOGGER: DualLogger = DualLogger {
 #[derive(clap::Parser, Debug)]
 #[command(
     name = "render",
-    version = "0.1.0",
+    version,
     about = "Headless GPU-accelerated video rendering engine"
 )]
 struct Opts {
@@ -175,12 +269,13 @@ fn resolve_debug_run_dir(
 }
 
 /// Creates the debug directory structure and wires up the file logger.
-fn setup_logging(run_dir: &std::path::Path) {
-    std::fs::create_dir_all(run_dir.join("frames")).expect("Failed to create debug frames dir");
-    let log_file = File::create(run_dir.join("logs.txt")).expect("Failed to create logs.txt");
+fn setup_logging(run_dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(run_dir.join("frames"))?;
+    let log_file = File::create(run_dir.join("logs.txt"))?;
     if let Ok(mut file_guard) = LOGGER.file.lock() {
         *file_guard = Some(log_file);
     }
+    Ok(())
 }
 
 /// Flushes and detaches the debug log file.
@@ -197,7 +292,8 @@ fn main() {
     use clap::Parser;
     let opts = Opts::parse();
 
-    let _ = log::set_logger(&LOGGER).map(|()| log::set_max_level(LevelFilter::Info));
+    let max_level = LOGGER.filter().max_level();
+    let _ = log::set_logger(&LOGGER).map(|()| log::set_max_level(max_level));
 
     let render_options = RenderOptions {
         include_paths: opts.include_paths.clone(),
@@ -282,7 +378,10 @@ fn run_once(opts: Opts, mut render_options: RenderOptions) {
         .as_ref()
         .map(|d| resolve_debug_run_dir(d, &spec_path));
     if let Some(ref run_dir) = run_dir_path {
-        setup_logging(run_dir);
+        if let Err(e) = setup_logging(run_dir) {
+            eprintln!("Error setting up debug directory {:?}: {}", run_dir, e);
+            std::process::exit(1);
+        }
     }
     render_options.debug_run_dir = run_dir_path;
 
@@ -313,10 +412,13 @@ fn run_once(opts: Opts, mut render_options: RenderOptions) {
 
     if opts.emit_json {
         sort_value_keyframes(&mut spec_value);
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&spec_value).expect("Failed to serialize spec")
-        );
+        match serde_json::to_string_pretty(&spec_value) {
+            Ok(json) => println!("{}", json),
+            Err(e) => {
+                eprintln!("Failed to serialize spec: {}", e);
+                std::process::exit(1);
+            }
+        }
         return;
     }
 

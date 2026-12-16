@@ -3,6 +3,28 @@ use s3::bucket::Bucket;
 use s3::creds::Credentials;
 use s3::region::Region;
 use std::fs::File;
+use std::time::Duration;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const API_TIMEOUT: Duration = Duration::from_secs(30);
+const UPLOAD_WRITE_TIMEOUT: Duration = Duration::from_secs(300);
+const UPLOAD_READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn upload_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(CONNECT_TIMEOUT)
+        .timeout_write(UPLOAD_WRITE_TIMEOUT)
+        .timeout_read(UPLOAD_READ_TIMEOUT)
+        .build()
+}
+
+fn api_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(CONNECT_TIMEOUT)
+        .timeout_write(API_TIMEOUT)
+        .timeout_read(API_TIMEOUT)
+        .build()
+}
 
 fn parse_bucket_uri(uri: &str, scheme: &str, label: &str) -> Result<(String, String)> {
     let Some(rest) = uri.strip_prefix(scheme) else {
@@ -49,7 +71,11 @@ pub fn upload_signed_url(local_path: &str, url: &str) -> Result<()> {
 
     // ureq 2.x returns Err(Error::Status(code, response)) for non-2xx responses,
     // so we must match on the error variant to extract the response body.
-    match ureq::put(url).set("Content-Type", content_type).send(file) {
+    match upload_agent()
+        .put(url)
+        .set("Content-Type", content_type)
+        .send(file)
+    {
         Ok(response) => {
             log::info!("Upload successful. Status code: {}", response.status());
             Ok(())
@@ -156,7 +182,8 @@ pub fn upload_mux(
     })
     .to_string();
 
-    let create_resp = match ureq::post("https://api.mux.com/video/v1/uploads")
+    let create_resp = match api_agent()
+        .post("https://api.mux.com/video/v1/uploads")
         .set("Authorization", &auth)
         .set("Content-Type", "application/json")
         .send_string(&create_body)
@@ -209,7 +236,8 @@ pub fn upload_mux(
     let file = File::open(local_path)
         .map_err(|e| RenderError::io(format!("Failed to open local file {}", local_path), e))?;
 
-    match ureq::put(&put_url)
+    match upload_agent()
+        .put(&put_url)
         .set("Content-Type", "video/mp4")
         .send(file)
     {
@@ -259,11 +287,12 @@ pub fn upload_mux(
 /// near-instant, but the API is eventually-consistent).
 fn fetch_mux_asset_id(auth: &str, upload_id: &str) -> Option<String> {
     let url = format!("https://api.mux.com/video/v1/uploads/{}", upload_id);
+    let agent = api_agent();
     for attempt in 0..10 {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(1500));
         }
-        let resp = match ureq::get(&url).set("Authorization", auth).call() {
+        let resp = match agent.get(&url).set("Authorization", auth).call() {
             Ok(resp) => resp,
             Err(e) => {
                 log::warn!(

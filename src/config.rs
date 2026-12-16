@@ -326,6 +326,17 @@ impl Asset {
         }
     }
 
+    pub fn path_mut(&mut self) -> &mut String {
+        match self {
+            Asset::Video { path }
+            | Asset::Image { path }
+            | Asset::Audio { path }
+            | Asset::Shader { path }
+            | Asset::Lut { path }
+            | Asset::Font { path } => path,
+        }
+    }
+
     pub fn kind_name(&self) -> &'static str {
         match self {
             Asset::Video { .. } => "Video",

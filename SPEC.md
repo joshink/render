@@ -39,29 +39,34 @@ H.264/AAC video.
 
 ```
 render [OPTIONS] <SPEC_PATH>
+render serve [OPTIONS]
 ```
 
-The binary is named `render`. Exactly one render specification is processed
-per invocation.
+The binary is named `render`. In one-shot mode, one `.json` or `.kdl` render
+specification is processed per invocation. `render serve` runs an HTTP job
+server (see `README.md`).
 
 ### 2.2 Options
 
 | Flag | Argument | Required | Description |
 | :--- | :--- | :--- | :--- |
-| `<SPEC_PATH>` | path | yes¹ | Positional path to the JSON spec. |
+| `<SPEC_PATH>` | path | yes¹ | Positional path to the `.json` or `.kdl` spec. |
 | `-i`, `--input` | path | yes¹ | Alternative to the positional argument. Takes precedence if both are given. |
-| `--debug` | dir | no | Enables debug mode; writes a timestamped run folder under `dir` (see §6.2). |
+| `--debug` | dir | no | Enables debug mode; writes a numbered run folder under `dir` (see §6.2). |
 | `-I`, `--include` | path | no | Extra directory or `.wgsl` file to scan for custom shaders. Repeatable. |
-| `-o`, `--output` | string | no | Overrides the spec's `output` path. |
+| `-o`, `--output` | string | no | Overrides the spec's `output` path (preserves `credentials`/`encode` when `output` is an object). |
 | `--width` | int | no | Overrides `composition.width`. |
 | `--height` | int | no | Overrides `composition.height`. |
 | `--fps` | int | no | Overrides `composition.fps`. |
 | `--duration` | float | no | Overrides `composition.duration`. |
 | `--set` | `key=value` | no | Overrides an arbitrary dotted spec path (e.g. `--set composition.fps=60`). Repeatable. |
+| `--emit-json` | flag | no | Prints the resolved spec JSON (after KDL transpilation and overrides) to `stdout` and exits without rendering. |
 | `--aws-key` | string | no | AWS access key id, used for `s3://` outputs. |
 | `--aws-secret` | string | no | AWS secret access key. |
 | `--gcs-key` | string | no | GCS HMAC access key, used for `gs://` outputs. |
 | `--gcs-secret` | string | no | GCS HMAC secret. |
+| `--mux-token-id` | string | no | Mux API token ID, used for `mux://` outputs. |
+| `--mux-token-secret` | string | no | Mux API token secret. |
 
 ¹ A spec path **MUST** be supplied either positionally or via `-i/--input`.
 
@@ -75,17 +80,18 @@ to an integer, float, boolean, `null`, or string (in that order). Quoted values
 `--width`, `--height`, `--fps`, and `--duration` are shorthand for the
 corresponding `--set` paths.
 
-### 2.4 Exit Behaviour
+### 2.4 Exit Behaviour & Logging
 
 | Code | Meaning |
 | :--- | :--- |
 | `0` | Render completed and all outputs (including any remote upload) succeeded. |
-| `1` | A recoverable run error — most commonly a failed remote upload, or a missing spec path. |
-| non-zero (abort) | An unrecoverable error during spec parsing, asset/font/shader loading, or GPU setup. These currently surface as a Rust panic rather than a graceful exit. |
+| `1` | Any failure: missing arguments, spec parse/validation error, asset/font/LUT/shader error, GPU setup error, FFmpeg encode failure, or upload failure. |
 
-> **Note.** Granular per-stage exit codes are not yet implemented. Resource and
-> shader-compilation failures abort the process; only render-loop and upload
-> failures return the clean `1` code.
+Diagnostic logs are written to `stderr` (and mirrored to `logs.txt` under
+`--debug`), leaving `stdout` reserved for machine-readable output (`--emit-json`
+and `mux://` asset IDs). Log verbosity defaults to `info` (with noisy GPU/HTTP
+internals dampened to `warn`) and can be configured via `RUST_LOG` (e.g.
+`RUST_LOG=debug` or `RUST_LOG=info,wgpu=debug`).
 
 ### 2.5 Library & Asset Resolution
 
@@ -188,10 +194,15 @@ discriminator.
 | `video` | `path` | Currently sampled as a still image for the visual track; its audio is usable via audio tracks. |
 | `audio` | `path` | Audio source for audio tracks. |
 | `shader` | `path` | A `.wgsl` file compiled into a custom effect/transition pipeline keyed by the asset id. |
+| `lut` | `path` | A `.cube` (1D or 3D) or HALD CLUT image for the `lut` effect. |
 | `font` | `path` | A `.ttf`/`.otf` file (local path or URL). |
 
-Any `path` beginning with `http://` or `https://` is downloaded and cached to a
-temporary file before use, for every asset type.
+Any `path` beginning with `http://` or `https://` is downloaded and cached
+locally before use, for every asset type. The cache directory defaults to
+`RENDER_CACHE_DIR` → `$XDG_CACHE_HOME/render` → `$HOME/.cache/render` →
+`<tmp>/render-cache`, with LRU eviction (`RENDER_CACHE_MAX_BYTES`, default
+10 GiB) and a per-download size cap (`RENDER_MAX_DOWNLOAD_BYTES`, default
+512 MiB).
 
 ### 3.5 Tracks
 
@@ -481,14 +492,17 @@ These ship with the engine and are referenced by `type` under a clip's
 | `hue_rotate` | `angle` (0.0) | Hue shift in degrees. |
 | `blur` | `radius` (0.0) | Gaussian blur radius. |
 | `glow` | `intensity` (0.0), `radius` (0.0), `threshold` (0.5) | Bloom from bright pixels above `threshold`. |
-| `film_grain` | `amount` (0.0), `speed` (1.0) | Animated noise. |
+| `bloom` | `bloomIntensity` (0.0), `bloomKnee` (0.5), `bloomRadius` (0.0), `bloomThreshold` (0.7), `highlightDrive` (1.0) | Soft-knee thresholded highlight bloom. |
+| `crt` | `barrelDistortion` (0.0), `brightness` (1.0), `cellSize` (3.0), `chromaticAberration` (0.0), `crtMode` (0.0), `flickerIntensity` (0.0), `maskIntensity` (0.0), `scanlineIntensity` (0.0), `signalArtifacts` (0.0), `vignetteIntensity` (0.0) | CRT phosphor mask, scanlines, and barrel distortion. |
+| `film_grain` | `amount` (0.0), `speed` (1.0), `size` (1.0) | Animated noise. |
 | `film_flicker` | `amount` (0.0), `speed` (1.0) | Brightness flicker. |
 | `depth_blur` | `focus_x` (0.5), `focus_y` (0.5), `focus_radius` (0.2), `near_blur` (0.0), `far_blur` (0.0), `depth_map` | Depth-of-field; `depth_map` is an optional asset id. |
 | `flow` | `amount` (0.0), `speed` (1.0), `decay` (0.95) | Feedback-buffer flow displacement. |
+| `lut` | `amount` (1.0), `lut` | 3D/1D `.cube` or HALD color look-up table grading (`lut` is a `lut` asset id). |
 
-`grayscale` and `brightness` are also evaluated in the compositor pass; the
-remaining registered effects run as post-processing passes (and contribute
-debug spot-checks only for video output).
+Per-clip `effects` on `media`, `solid`, and `text` clips run in isolated clip
+space before the clip is blended onto the timeline. `effect` clips act as
+adjustment layers over the composited image accumulated from lower tracks.
 
 ### 5.2 Built-in Transitions
 
@@ -506,12 +520,12 @@ with a matching `shader` id).
 ### 5.3 Custom Shaders
 
 Additional WGSL effects ship in `library/effects/` without an `EFFECTS_METADATA`
-block (e.g. `bloom`, `chromatic_aberration`, `circuit_bent`, `crt`,
-`directional_blur`, `displacement_map`, `dithering`, `edge_detect`,
-`fluted_glass`, `halftone`, `ink`, `magnify_lens`, `pixelation`, `posterize`,
-`slice`, `smear`, `threshold`, `voxel`). Reference them by file stem as an
-effect `type` (or as a `shader` asset), and pass parameters per the contract in
-§7. You may add your own via `--include`.
+block (e.g. `chromatic_aberration`, `circuit_bent`, `directional_blur`,
+`displacement_map`, `dithering`, `edge_detect`, `fluted_glass`, `halftone`,
+`ink`, `magnify_lens`, `pixelation`, `posterize`, `slice`, `smear`,
+`threshold`, `voxel`). Reference them by file stem as an effect `type` (or as a
+`shader` asset), and pass parameters per the contract in §7. You may add your
+own via `--include`.
 
 ---
 
@@ -537,7 +551,7 @@ With `--debug <dir>`, the engine creates a unique run folder
 
 ```
 <specname>_render_0001/
-├── logs.txt        # full execution trace (also echoed to stdout)
+├── logs.txt        # full execution trace (also echoed to stderr)
 ├── review.json     # spot-check frame index → {timestamp, file, explanation}
 └── frames/
     ├── frame_0000.png

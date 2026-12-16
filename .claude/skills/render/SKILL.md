@@ -50,7 +50,7 @@ Clip types: `media`, `solid`, `text`, `effect`. Any numeric property accepts a c
 
 ## Gotchas
 
-- **Run from the repo root** (or set `RENDER_LIBRARY_PATH` to the absolute path of `library/`). Otherwise the compositor shader/fonts aren't found and the process aborts.
+- **Library resolution**: finds `library/` via `RENDER_LIBRARY_PATH`, `./library`, or relative to the executable (installed via `./install.sh`). If missing, the CLI exits cleanly with code `1`.
 - **MP4 needs `ffmpeg` on PATH.** A failed encode fails the render.
 - **Clips on one track are strictly sequential** — start times are computed (`track.start + Σdurations + Σoffsets`), there is no per-clip `start`. To overlap content, use more tracks; track index 0 is the backmost.
 - **Transitions only cross-blend adjacent clips on the same track** (`from`/`to` ids). `start` defaults to straddling the cut.
@@ -62,7 +62,7 @@ Clip types: `media`, `solid`, `text`, `effect`. Any numeric property accepts a c
 - **Colors are 0.0–1.0 floats** (`[r,g,b,a]`), not 0–255. Rotation is degrees. Position default is canvas center.
 - **Custom WGSL shader params are packed alphabetically by key, positionally** — the shader's `CustomParams` struct fields must be declared in the same alphabetical order, or values land in the wrong fields with no warning. Strings/3+-element arrays in `params` are silently skipped. (Contract: SPEC.md §7.)
 - **Audio mixes at unity gain** — no automatic attenuation; overlapping loud clips can clip.
-- **Load errors panic** (spec parse, missing asset/font/shader, GPU setup) rather than exiting gracefully; exit code 1 means a render-loop or upload failure.
+- **Clean exit codes & stderr logging**: all failures (spec parse/validation, missing assets/fonts/shaders, GPU init, encode, upload) exit cleanly with code `1`. Logs go to `stderr` (respecting `RUST_LOG`), leaving `stdout` clean for `--emit-json` and `mux://` asset IDs.
 
 ## Server mode
 
@@ -72,7 +72,7 @@ curl -s -X POST localhost:8080/render -H 'Content-Type: application/json' --data
 # → {"id":…,"status_url":…,"events_url":…}; stream progress: curl -N localhost:8080/render/<id>/events
 ```
 
-- Specs with **local output paths are rejected (422)** — server mode requires `s3://`, `gs://`, `mux://`, or a signed `https://` PUT URL.
+- Specs with **local output paths, local assets outside `library/`, or oversized compositions (>8K / >120 fps / >1 h) are rejected (422)** — server mode requires remote destinations (`s3://`, `gs://`, `mux://`, or signed `https://` PUT) and `http(s)://` or bundled `library/` assets.
 - `POST /render` returns 202 immediately; poll `status_url` or stream SSE from `events_url` until `done`/`failed`. Job state is **evicted 15 minutes** after completion (then 404).
 - `mux://` output reports the Mux asset ID and does not wait for processing.
 

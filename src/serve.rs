@@ -9,7 +9,9 @@
 //!
 //! Outputs must be remote destinations (`s3://`, `gs://`, `mux://`, or a
 //! signed `http(s)://` PUT URL) — the server never streams rendered bytes
-//! back over the response, it reports where the output landed.
+//! back over the response, it reports where the output landed. Local asset
+//! paths are restricted to files inside the bundled `library/` directory so
+//! untrusted requests cannot read arbitrary host files.
 //!
 //! Concurrency model: the axum/tokio side only shuffles small JSON payloads;
 //! actual rendering happens on a fixed pool of OS worker threads fed by a
@@ -25,11 +27,11 @@
 //! `lock_unpoisoned`, which recovers a poisoned lock instead of giving up.
 //! See its doc comment for why this is sound here.
 
-use crate::config::REMOTE_SCHEMES;
+use crate::config::{RenderSpec, REMOTE_SCHEMES};
 use crate::error::{RenderError, Result};
 use crate::pipeline::{self, Progress, RenderOptions};
 use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -37,6 +39,7 @@ use axum::{Json, Router};
 use log::{error, info, warn};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
+use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -49,6 +52,13 @@ const JOB_RETENTION: Duration = Duration::from_secs(15 * 60);
 /// How often the janitor sweeps for expired jobs.
 const JANITOR_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Server-mode composition safety caps (reject extreme dimensions or frame
+/// counts with 422 before allocating GPU textures or spinning up workers).
+const MAX_SERVER_DIMENSION: u32 = 7680; // 8K
+const MAX_SERVER_FPS: u32 = 120;
+const MAX_SERVER_DURATION_SECS: f32 = 3600.0; // 1 hour
+const MAX_SERVER_FRAMES: u64 = 180_000;
+
 // ─── Job state ────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -60,9 +70,11 @@ pub enum JobPhase {
     Failed,
 }
 
-/// A snapshot of a job's status, broadcast to pollers and SSE subscribers.
+/// A snapshot of a job's status, broadcast identically to both `GET /render/{id}`
+/// pollers and `GET /render/{id}/events` SSE subscribers.
 #[derive(Clone, Debug, Serialize)]
 pub struct JobState {
+    pub id: String,
     pub status: JobPhase,
     /// Pipeline stage detail while `status == running`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -76,32 +88,36 @@ pub struct JobState {
 }
 
 impl JobState {
-    fn queued() -> Self {
+    fn queued(id: String) -> Self {
         JobState {
+            id,
             status: JobPhase::Queued,
             progress: None,
             output: None,
             error: None,
         }
     }
-    fn running(progress: Option<Progress>) -> Self {
+    fn running(id: String, progress: Option<Progress>) -> Self {
         JobState {
+            id,
             status: JobPhase::Running,
             progress,
             output: None,
             error: None,
         }
     }
-    fn done(output: String) -> Self {
+    fn done(id: String, output: String) -> Self {
         JobState {
+            id,
             status: JobPhase::Done,
             progress: None,
             output: Some(output),
             error: None,
         }
     }
-    fn failed(error: String) -> Self {
+    fn failed(id: String, error: String) -> Self {
         JobState {
+            id,
             status: JobPhase::Failed,
             progress: None,
             output: None,
@@ -117,7 +133,7 @@ impl JobState {
 
 struct QueueItem {
     id: String,
-    spec: crate::config::RenderSpec,
+    spec: RenderSpec,
     tx: watch::Sender<JobState>,
 }
 
@@ -131,6 +147,7 @@ type ExpiryQueue = Arc<Mutex<VecDeque<(Instant, String)>>>;
 struct AppState {
     registry: Registry,
     queue: mpsc::SyncSender<QueueItem>,
+    shutdown: watch::Receiver<bool>,
 }
 
 /// Locks a shared mutex, recovering it if a panicking thread poisoned it.
@@ -156,18 +173,29 @@ pub struct ServeOptions {
     pub render: RenderOptions,
 }
 
+fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/render", post(submit_render))
+        .route("/render/{id}", get(job_status))
+        .route("/render/{id}/events", get(job_events))
+        .route("/healthz", get(healthz))
+        .with_state(state)
+}
+
 /// Starts the HTTP server and blocks until shutdown (Ctrl-C / SIGTERM).
 ///
-/// Shutdown order: stop accepting connections and drain HTTP, then fail any
-/// still-queued jobs, then join the worker threads so in-flight renders run
-/// to completion (and their temp files / ffmpeg children are cleaned up)
-/// before the process exits.
+/// Shutdown order: signal shutdown (which closes active SSE streams so HTTP
+/// drains promptly and marks queued jobs as failed), stop accepting new
+/// connections, drop the runtime/queue sender, then join worker threads so any
+/// in-flight render runs to completion and cleans up its temp files / ffmpeg
+/// children before exit.
 pub fn serve(opts: ServeOptions) -> Result<()> {
     let (queue_tx, queue_rx) = mpsc::sync_channel::<QueueItem>(opts.queue_capacity.max(1));
     let queue_rx = Arc::new(Mutex::new(queue_rx));
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
     let expiry: ExpiryQueue = Arc::new(Mutex::new(VecDeque::new()));
     let shutting_down = Arc::new(AtomicBool::new(false));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let workers = opts.concurrency.max(1);
     let mut worker_handles = Vec::with_capacity(workers);
@@ -193,21 +221,18 @@ pub fn serve(opts: ServeOptions) -> Result<()> {
             .map_err(|e| RenderError::io("Failed to spawn job janitor", e))?;
     }
 
-    let app = Router::new()
-        .route("/render", post(submit_render))
-        .route("/render/{id}", get(job_status))
-        .route("/render/{id}/events", get(job_events))
-        .route("/healthz", get(healthz))
-        .with_state(AppState {
-            registry,
-            queue: queue_tx,
-        });
+    let app = build_router(AppState {
+        registry,
+        queue: queue_tx,
+        shutdown: shutdown_rx,
+    });
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| RenderError::io("Failed to start tokio runtime", e))?;
 
+    let signal_flag = Arc::clone(&shutting_down);
     let serve_result = rt.block_on(async move {
         let addr = format!("{}:{}", opts.host, opts.port);
         let listener = tokio::net::TcpListener::bind(&addr)
@@ -221,14 +246,14 @@ pub fn serve(opts: ServeOptions) -> Result<()> {
             opts.queue_capacity.max(1),
         );
         axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal())
+            .with_graceful_shutdown(shutdown_signal(signal_flag, shutdown_tx))
             .await
             .map_err(|e| RenderError::Server(format!("Server error: {}", e)))
     });
 
-    // HTTP is drained. Workers fail (rather than render) anything still
-    // queued, and dropping the runtime drops the last queue senders, which
-    // ends the worker loops once the queue is empty.
+    // Ensure shutdown flag is set even if serve exited with an error before
+    // the signal fired, then drop the runtime (and the last queue sender) so
+    // worker loops exit once in-flight renders finish.
     shutting_down.store(true, Ordering::SeqCst);
     drop(rt);
 
@@ -263,7 +288,7 @@ fn janitor_loop(registry: Registry, expiry: ExpiryQueue) {
     }
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(shutting_down: Arc<AtomicBool>, shutdown_tx: watch::Sender<bool>) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -284,6 +309,113 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
     info!("Shutdown signal received, stopping server...");
+    // Fail not-yet-started queued jobs and close active SSE streams so HTTP
+    // draining does not stall waiting on long-lived SSE connections.
+    shutting_down.store(true, Ordering::SeqCst);
+    let _ = shutdown_tx.send(true);
+}
+
+// ─── Server-mode spec guardrails ──────────────────────────────────────────────
+
+/// Resolves a non-HTTP asset path against `library/`, ensuring it stays
+/// strictly within the canonicalized library root (preventing arbitrary host
+/// filesystem reads and `..` path traversal).
+fn resolve_bundled_library_asset(raw_path: &str, lib_root: &FsPath) -> Option<PathBuf> {
+    let p = FsPath::new(raw_path);
+    if p.is_absolute() {
+        return None;
+    }
+    if p.components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        return None;
+    }
+
+    let canon_lib = std::fs::canonicalize(lib_root).ok()?;
+    let mut candidates = vec![lib_root.join(p)];
+    if let Some(stripped) = raw_path.strip_prefix("library/") {
+        candidates.push(lib_root.join(stripped));
+    }
+    if let Some(stripped) = raw_path.strip_prefix("fonts/") {
+        candidates.push(lib_root.join("fonts").join(stripped));
+    }
+
+    for candidate in candidates {
+        if let Ok(canon) = std::fs::canonicalize(&candidate) {
+            if canon.starts_with(&canon_lib) && canon.is_file() {
+                return Some(canon);
+            }
+        }
+    }
+    None
+}
+
+/// Validates server-mode constraints (remote output, composition limits, and
+/// asset path sandboxing) and canonicalizes verified bundled library paths so
+/// workers can never be shadowed by files in the current working directory.
+fn validate_server_spec(spec: &mut RenderSpec) -> std::result::Result<(), String> {
+    // 1. Output must be remote.
+    let dest = spec.output.path();
+    if !spec.output.is_remote() {
+        return Err(format!(
+            "Output must be a remote destination ({}); got '{}'",
+            REMOTE_SCHEMES.join(", "),
+            dest
+        ));
+    }
+
+    // 2. Enforce composition resource limits.
+    let comp = &spec.composition;
+    if comp.width > MAX_SERVER_DIMENSION || comp.height > MAX_SERVER_DIMENSION {
+        return Err(format!(
+            "Composition dimensions {}x{} exceed server maximum {}x{}",
+            comp.width, comp.height, MAX_SERVER_DIMENSION, MAX_SERVER_DIMENSION
+        ));
+    }
+    if comp.fps > MAX_SERVER_FPS {
+        return Err(format!(
+            "Composition fps {} exceeds server maximum {}",
+            comp.fps, MAX_SERVER_FPS
+        ));
+    }
+    if comp.duration > MAX_SERVER_DURATION_SECS {
+        return Err(format!(
+            "Composition duration {:.1}s exceeds server maximum {:.0}s",
+            comp.duration, MAX_SERVER_DURATION_SECS
+        ));
+    }
+    let total_frames = ((comp.duration as f64) * (comp.fps as f64)).ceil() as u64;
+    if total_frames > MAX_SERVER_FRAMES {
+        return Err(format!(
+            "Composition total frames ({}) exceeds server maximum ({})",
+            total_frames, MAX_SERVER_FRAMES
+        ));
+    }
+
+    // 3. Restrict assets to http(s) URLs or bundled files inside library/.
+    let lib_root = pipeline::get_library_path();
+    for (asset_id, asset) in &mut spec.assets {
+        let path = asset.path();
+        if path.starts_with("http://") || path.starts_with("https://") {
+            continue;
+        }
+        match resolve_bundled_library_asset(path, &lib_root) {
+            Some(canon) => {
+                *asset.path_mut() = canon.to_string_lossy().into_owned();
+            }
+            None => {
+                return Err(format!(
+                    "Asset '{}' path '{}' is not permitted in server mode: only http(s):// URLs or bundled library/ assets are allowed",
+                    asset_id, path
+                ));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 // ─── Worker loop ──────────────────────────────────────────────────────────────
@@ -307,20 +439,22 @@ fn worker_loop(
         // the HTTP side is already gone, so no client could collect them.
         if shutting_down.load(Ordering::SeqCst) {
             let _ = tx.send(JobState::failed(
+                id,
                 "Server shut down before the job started".to_string(),
             ));
             continue;
         }
 
         info!("[worker {}] starting render job {}", worker_id, id);
-        let _ = tx.send(JobState::running(None));
+        let _ = tx.send(JobState::running(id.clone(), None));
 
         let progress_tx = tx.clone();
-        // The pipeline still contains panicking paths (deep engine/config
-        // code); a panic must fail the job, not the server.
+        let progress_id = id.clone();
+        // Catch any panic from lower-level dependencies (e.g. wgpu backend) so
+        // it fails the job rather than crashing the server.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             pipeline::render(spec, &render_opts, &|p: Progress| {
-                let _ = progress_tx.send(JobState::running(Some(p)));
+                let _ = progress_tx.send(JobState::running(progress_id.clone(), Some(p)));
             })
         }));
 
@@ -328,11 +462,11 @@ fn worker_loop(
             Ok(Ok(outcome)) => {
                 info!("[worker {}] job {} done: {}", worker_id, id, outcome.output);
                 pipeline::print_performance_profile(&outcome.timings);
-                JobState::done(outcome.output)
+                JobState::done(id.clone(), outcome.output)
             }
             Ok(Err(e)) => {
                 error!("[worker {}] job {} failed: {}", worker_id, id, e);
-                JobState::failed(e.to_string())
+                JobState::failed(id.clone(), e.to_string())
             }
             Err(panic) => {
                 let msg = panic_message(panic);
@@ -340,7 +474,7 @@ fn worker_loop(
                 // The panic may have left this thread's cached GPU device in
                 // an unusable state; force the next job to re-initialise.
                 pipeline::invalidate_gpu_cache();
-                JobState::failed(format!("render panicked: {}", msg))
+                JobState::failed(id.clone(), format!("render panicked: {}", msg))
             }
         };
         let _ = tx.send(final_state);
@@ -377,7 +511,7 @@ async fn healthz() -> impl IntoResponse {
 
 /// `POST /render` — accepts a render spec as JSON (or KDL with a
 /// `Content-Type` containing "kdl"), validates it, and enqueues it.
-/// Responds `202 Accepted` with the job id.
+/// Responds `202 Accepted` with the job id and `Location` header.
 async fn submit_render(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -402,27 +536,20 @@ async fn submit_render(
         Err(e) => return error_response(StatusCode::BAD_REQUEST, e.to_string()),
     };
 
-    let spec = match pipeline::finalize_spec(spec_value) {
+    let mut spec = match pipeline::finalize_spec(spec_value) {
         Ok(s) => s,
         Err(e) => return error_response(StatusCode::BAD_REQUEST, e.to_string()),
     };
 
-    // The server never returns rendered bytes; the deliverable is the remote
-    // location, so local output paths are rejected outright.
-    let dest = spec.output.path().to_string();
-    if !spec.output.is_remote() {
-        return error_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!(
-                "Output must be a remote destination ({}); got '{}'",
-                REMOTE_SCHEMES.join(", "),
-                dest
-            ),
-        );
+    if let Err(msg) = validate_server_spec(&mut spec) {
+        return error_response(StatusCode::UNPROCESSABLE_ENTITY, msg);
     }
 
+    let dest = spec.output.path().to_string();
     let id = uuid::Uuid::new_v4().to_string();
-    let (tx, rx) = watch::channel(JobState::queued());
+    let status_url = format!("/render/{}", id);
+    let events_url = format!("/render/{}/events", id);
+    let (tx, rx) = watch::channel(JobState::queued(id.clone()));
     lock_unpoisoned(&state.registry).insert(id.clone(), rx);
 
     match state.queue.try_send(QueueItem {
@@ -432,13 +559,18 @@ async fn submit_render(
     }) {
         Ok(()) => {
             info!("Queued render job {} (output: {})", id, dest);
+            let mut resp_headers = HeaderMap::new();
+            if let Ok(loc) = HeaderValue::from_str(&status_url) {
+                resp_headers.insert(header::LOCATION, loc);
+            }
             (
                 StatusCode::ACCEPTED,
+                resp_headers,
                 Json(serde_json::json!({
                     "id": id,
                     "status": "queued",
-                    "status_url": format!("/render/{}", id),
-                    "events_url": format!("/render/{}/events", id),
+                    "status_url": status_url,
+                    "events_url": events_url,
                 })),
             )
                 .into_response()
@@ -446,10 +578,14 @@ async fn submit_render(
         Err(mpsc::TrySendError::Full(_)) => {
             lock_unpoisoned(&state.registry).remove(&id);
             warn!("Render queue full, rejecting job");
-            error_response(
+            let mut resp_headers = HeaderMap::new();
+            resp_headers.insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+            (
                 StatusCode::SERVICE_UNAVAILABLE,
-                "Render queue is full, retry later".into(),
+                resp_headers,
+                Json(serde_json::json!({ "error": "Render queue is full, retry later" })),
             )
+                .into_response()
         }
         Err(mpsc::TrySendError::Disconnected(_)) => {
             lock_unpoisoned(&state.registry).remove(&id);
@@ -467,15 +603,14 @@ async fn job_status(State(state): State<AppState>, Path(id): Path<String>) -> Re
         return error_response(StatusCode::NOT_FOUND, format!("Unknown job id: {}", id));
     };
     let snapshot = rx.borrow().clone();
-    let mut body = serde_json::to_value(&snapshot).unwrap_or_else(|_| serde_json::json!({}));
-    body["id"] = serde_json::Value::String(id);
-    Json(body).into_response()
+    Json(snapshot).into_response()
 }
 
 /// `GET /render/{id}/events` — SSE stream of status updates. Emits the
 /// current state immediately, then every change, and closes after the
-/// terminal (done/failed) event. Intermediate per-frame progress updates are
-/// coalesced by the watch channel if the client is slower than the renderer.
+/// terminal (done/failed) event or on server shutdown. Intermediate per-frame
+/// progress updates are coalesced by the watch channel if the client is slower
+/// than the renderer.
 async fn job_events(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let Some(rx) = lookup_job(&state.registry, &id) else {
         return error_response(StatusCode::NOT_FOUND, format!("Unknown job id: {}", id));
@@ -483,6 +618,7 @@ async fn job_events(State(state): State<AppState>, Path(id): Path<String>) -> Re
 
     struct StreamState {
         rx: watch::Receiver<JobState>,
+        shutdown: watch::Receiver<bool>,
         first: bool,
         ended: bool,
     }
@@ -490,6 +626,7 @@ async fn job_events(State(state): State<AppState>, Path(id): Path<String>) -> Re
     let stream = futures_util::stream::unfold(
         StreamState {
             rx,
+            shutdown: state.shutdown.clone(),
             first: true,
             ended: false,
         },
@@ -497,10 +634,22 @@ async fn job_events(State(state): State<AppState>, Path(id): Path<String>) -> Re
             if st.ended {
                 return None;
             }
-            if !st.first && st.rx.changed().await.is_err() {
-                // Sender dropped without a terminal state (should not happen);
-                // close the stream rather than hanging the client.
-                return None;
+            if !st.first {
+                if *st.shutdown.borrow() {
+                    return None;
+                }
+                tokio::select! {
+                    res = st.rx.changed() => {
+                        if res.is_err() {
+                            // Sender dropped without a terminal state; close cleanly.
+                            return None;
+                        }
+                    }
+                    _ = st.shutdown.changed() => {
+                        // Server is shutting down; close stream promptly so HTTP drains.
+                        return None;
+                    }
+                }
             }
             st.first = false;
             let snapshot = st.rx.borrow_and_update().clone();
@@ -516,4 +665,347 @@ async fn job_events(State(state): State<AppState>, Path(id): Path<String>) -> Re
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    struct TestServer {
+        base_url: String,
+        queue_rx: mpsc::Receiver<QueueItem>,
+        shutdown_tx: watch::Sender<bool>,
+        _rt: tokio::runtime::Runtime,
+    }
+
+    impl TestServer {
+        fn start(queue_capacity: usize) -> Self {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+
+            let (queue_tx, queue_rx) = mpsc::sync_channel::<QueueItem>(queue_capacity);
+            let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+            let app = build_router(AppState {
+                registry,
+                queue: queue_tx,
+                shutdown: shutdown_rx.clone(),
+            });
+
+            let addr = rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let mut sd = shutdown_rx;
+                tokio::spawn(async move {
+                    let _ = axum::serve(listener, app)
+                        .with_graceful_shutdown(async move {
+                            while !*sd.borrow() {
+                                if sd.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                        .await;
+                });
+                addr
+            });
+
+            Self {
+                base_url: format!("http://{}", addr),
+                queue_rx,
+                shutdown_tx,
+                _rt: rt,
+            }
+        }
+    }
+
+    fn minimal_remote_spec(output: &str, assets: serde_json::Value) -> String {
+        serde_json::json!({
+            "version": "1.0",
+            "output": output,
+            "composition": { "width": 640, "height": 360, "fps": 30, "duration": 2.0 },
+            "assets": assets,
+            "tracks": [{
+                "id": "bg",
+                "clips": [{
+                    "id": "c1",
+                    "type": "solid",
+                    "duration": 2.0,
+                    "solid_params": { "color": [0.1, 0.2, 0.3, 1.0] }
+                }]
+            }]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn test_healthz() {
+        let srv = TestServer::start(4);
+        let resp = ureq::get(&format!("{}/healthz", srv.base_url))
+            .call()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&resp.into_string().unwrap()).unwrap();
+        assert_eq!(body["status"], "ok");
+    }
+
+    #[test]
+    fn test_submit_invalid_json_and_kdl_returns_400() {
+        let srv = TestServer::start(4);
+
+        let err = ureq::post(&format!("{}/render", srv.base_url))
+            .set("Content-Type", "application/json")
+            .send_string("{not valid json")
+            .unwrap_err();
+        assert!(matches!(err, ureq::Error::Status(400, _)));
+
+        let err = ureq::post(&format!("{}/render", srv.base_url))
+            .set("Content-Type", "application/kdl")
+            .send_string("composition { broken")
+            .unwrap_err();
+        assert!(matches!(err, ureq::Error::Status(400, _)));
+    }
+
+    #[test]
+    fn test_submit_local_output_returns_422() {
+        let srv = TestServer::start(4);
+        let spec = minimal_remote_spec("local_out.mp4", serde_json::json!({}));
+
+        let err = ureq::post(&format!("{}/render", srv.base_url))
+            .set("Content-Type", "application/json")
+            .send_string(&spec)
+            .unwrap_err();
+        match err {
+            ureq::Error::Status(code, resp) => {
+                assert_eq!(code, 422);
+                assert!(resp.into_string().unwrap().contains("remote destination"));
+            }
+            other => panic!("expected 422, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_submit_asset_sandboxing() {
+        let srv = TestServer::start(4);
+
+        // Absolute path -> 422
+        let spec_abs = minimal_remote_spec(
+            "s3://bucket/out.mp4",
+            serde_json::json!({ "leak": { "type": "image", "path": "/etc/hosts" } }),
+        );
+        let err = ureq::post(&format!("{}/render", srv.base_url))
+            .set("Content-Type", "application/json")
+            .send_string(&spec_abs)
+            .unwrap_err();
+        assert!(matches!(err, ureq::Error::Status(422, _)));
+
+        // Path traversal -> 422
+        let spec_trav = minimal_remote_spec(
+            "s3://bucket/out.mp4",
+            serde_json::json!({ "leak": { "type": "font", "path": "library/../Cargo.toml" } }),
+        );
+        let err = ureq::post(&format!("{}/render", srv.base_url))
+            .set("Content-Type", "application/json")
+            .send_string(&spec_trav)
+            .unwrap_err();
+        assert!(matches!(err, ureq::Error::Status(422, _)));
+
+        // Local repo file outside library/ -> 422
+        let spec_local = minimal_remote_spec(
+            "s3://bucket/out.mp4",
+            serde_json::json!({ "leak": { "type": "image", "path": "Cargo.toml" } }),
+        );
+        let err = ureq::post(&format!("{}/render", srv.base_url))
+            .set("Content-Type", "application/json")
+            .send_string(&spec_local)
+            .unwrap_err();
+        assert!(matches!(err, ureq::Error::Status(422, _)));
+
+        // Bundled library font + HTTPS asset -> 202 Accepted
+        let spec_ok = minimal_remote_spec(
+            "s3://bucket/out.mp4",
+            serde_json::json!({
+                "font": { "type": "font", "path": "fonts/Inter-VF.ttf" },
+                "bg": { "type": "image", "path": "https://example.com/bg.png" }
+            }),
+        );
+        let resp = ureq::post(&format!("{}/render", srv.base_url))
+            .set("Content-Type", "application/json")
+            .send_string(&spec_ok)
+            .unwrap();
+        assert_eq!(resp.status(), 202);
+        // Verify queued spec canonicalized the bundled font inside library/.
+        let item = srv.queue_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let font_path = item.spec.assets.get("font").unwrap().path();
+        assert!(
+            FsPath::new(font_path).is_absolute() && font_path.ends_with("Inter-VF.ttf"),
+            "expected canonicalized library path, got {}",
+            font_path
+        );
+    }
+
+    #[test]
+    fn test_submit_oversized_composition_returns_422() {
+        let srv = TestServer::start(4);
+        let mut spec: serde_json::Value =
+            serde_json::from_str(&minimal_remote_spec("s3://b/o.mp4", serde_json::json!({})))
+                .unwrap();
+        spec["composition"]["width"] = serde_json::json!(16384);
+
+        let err = ureq::post(&format!("{}/render", srv.base_url))
+            .set("Content-Type", "application/json")
+            .send_string(&spec.to_string())
+            .unwrap_err();
+        assert!(matches!(err, ureq::Error::Status(422, _)));
+    }
+
+    #[test]
+    fn test_unknown_job_returns_404() {
+        let srv = TestServer::start(4);
+        let err = ureq::get(&format!("{}/render/does-not-exist", srv.base_url))
+            .call()
+            .unwrap_err();
+        assert!(matches!(err, ureq::Error::Status(404, _)));
+
+        let err = ureq::get(&format!("{}/render/does-not-exist/events", srv.base_url))
+            .call()
+            .unwrap_err();
+        assert!(matches!(err, ureq::Error::Status(404, _)));
+    }
+
+    #[test]
+    fn test_submit_poll_and_sse_lifecycle() {
+        let srv = TestServer::start(4);
+        let spec = minimal_remote_spec("s3://bucket/final.mp4", serde_json::json!({}));
+
+        let resp = ureq::post(&format!("{}/render", srv.base_url))
+            .set("Content-Type", "application/json")
+            .send_string(&spec)
+            .unwrap();
+        assert_eq!(resp.status(), 202);
+        let location = resp.header("Location").unwrap().to_string();
+        let accepted: serde_json::Value =
+            serde_json::from_str(&resp.into_string().unwrap()).unwrap();
+        let id = accepted["id"].as_str().unwrap().to_string();
+        assert_eq!(location, format!("/render/{}", id));
+
+        // Poll GET /render/{id} while queued.
+        let poll = ureq::get(&format!("{}{}", srv.base_url, location))
+            .call()
+            .unwrap();
+        assert_eq!(poll.status(), 200);
+        let status_json: serde_json::Value =
+            serde_json::from_str(&poll.into_string().unwrap()).unwrap();
+        assert_eq!(status_json["id"], id);
+        assert_eq!(status_json["status"], "queued");
+
+        // Drive state transitions from a background thread while reading SSE.
+        let item = srv.queue_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let driver = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = item.tx.send(JobState::running(
+                item.id.clone(),
+                Some(Progress::Rendering {
+                    frame: 1,
+                    total_frames: 60,
+                }),
+            ));
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = item
+                .tx
+                .send(JobState::done(item.id, "s3://bucket/final.mp4".into()));
+        });
+
+        let sse_resp = ureq::get(&format!("{}/render/{}/events", srv.base_url, id))
+            .call()
+            .unwrap();
+        assert_eq!(sse_resp.status(), 200);
+        let mut body = String::new();
+        sse_resp.into_reader().read_to_string(&mut body).unwrap();
+        driver.join().unwrap();
+
+        assert!(
+            body.contains("event: status"),
+            "missing event type: {}",
+            body
+        );
+        assert!(body.contains(&id), "SSE payload missing job id: {}", body);
+        assert!(
+            body.contains("\"status\":\"done\""),
+            "missing done event: {}",
+            body
+        );
+        assert!(
+            body.contains("\"output\":\"s3://bucket/final.mp4\""),
+            "missing output: {}",
+            body
+        );
+    }
+
+    #[test]
+    fn test_queue_full_returns_503_with_retry_after() {
+        let srv = TestServer::start(1);
+        let spec = minimal_remote_spec("s3://bucket/out.mp4", serde_json::json!({}));
+
+        let first = ureq::post(&format!("{}/render", srv.base_url))
+            .set("Content-Type", "application/json")
+            .send_string(&spec)
+            .unwrap();
+        assert_eq!(first.status(), 202);
+
+        let err = ureq::post(&format!("{}/render", srv.base_url))
+            .set("Content-Type", "application/json")
+            .send_string(&spec)
+            .unwrap_err();
+        match err {
+            ureq::Error::Status(code, resp) => {
+                assert_eq!(code, 503);
+                assert_eq!(resp.header("Retry-After"), Some("5"));
+            }
+            other => panic!("expected 503, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_shutdown_closes_active_sse_stream() {
+        let srv = TestServer::start(4);
+        let spec = minimal_remote_spec("s3://bucket/out.mp4", serde_json::json!({}));
+
+        let resp = ureq::post(&format!("{}/render", srv.base_url))
+            .set("Content-Type", "application/json")
+            .send_string(&spec)
+            .unwrap();
+        let accepted: serde_json::Value =
+            serde_json::from_str(&resp.into_string().unwrap()).unwrap();
+        let id = accepted["id"].as_str().unwrap().to_string();
+
+        // Keep the QueueItem alive so the watch sender does NOT drop.
+        let _held_item = srv.queue_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        let sse_url = format!("{}/render/{}/events", srv.base_url, id);
+        let sse_handle = std::thread::spawn(move || {
+            let resp = ureq::AgentBuilder::new()
+                .timeout_read(Duration::from_secs(3))
+                .build()
+                .get(&sse_url)
+                .call()
+                .unwrap();
+            let mut body = String::new();
+            resp.into_reader().read_to_string(&mut body).unwrap();
+            body
+        });
+
+        // Give the client a moment to connect and receive the initial queued event,
+        // then fire shutdown.
+        std::thread::sleep(Duration::from_millis(80));
+        let _ = srv.shutdown_tx.send(true);
+
+        let body = sse_handle.join().expect("SSE thread should finish cleanly");
+        assert!(body.contains("\"status\":\"queued\""), "got body: {}", body);
+    }
 }

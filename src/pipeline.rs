@@ -277,14 +277,8 @@ pub fn resolve_asset_path(path: &str) -> std::path::PathBuf {
 /// rewriting the spec paths in place.
 pub fn fetch_remote_assets(spec: &mut RenderSpec) -> Result<()> {
     for (asset_id, asset) in &mut spec.assets {
-        let (kind, path) = match asset {
-            Asset::Video { path } => ("Video", path),
-            Asset::Image { path } => ("Image", path),
-            Asset::Audio { path } => ("Audio", path),
-            Asset::Shader { path } => ("Shader", path),
-            Asset::Lut { path } => ("LUT", path),
-            Asset::Font { path, .. } => ("Font", path),
-        };
+        let kind = asset.kind_name();
+        let path = asset.path_mut();
         if path.starts_with("http://") || path.starts_with("https://") {
             info!(
                 "Fetching remote {} asset '{}' from URL: {}",
