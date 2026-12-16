@@ -12,6 +12,7 @@ an H.264/AAC MP4 using WebGPU (`wgpu`) compute shaders.
 ## Contents
 
 - [Quick Start](#quick-start)
+- [Showcase Demo](#showcase-demo)
 - [Input Formats](#input-formats)
 - [Capabilities](#capabilities)
 - [Server Mode](#server-mode)
@@ -54,6 +55,24 @@ works from any working directory.
 ```bash
 cargo test --lib --test shaders        # unit + WGSL validation tests (no GPU required)
 cargo test --release --test integration # end-to-end GPU & FFmpeg suite
+```
+
+## Showcase Demo
+
+![Nocturne showcase preview](./examples/showcase/preview.jpg)
+
+A 10-second 720p reel in [examples/showcase/showcase.kdl](./examples/showcase/showcase.kdl)
+combining multi-track compositing, `screen` blending, a 3D `.cube` LUT, a
+reusable preset, `bloom`, `film_grain`, `chromatic_aberration`, `hue_rotate`, a
+custom naga-reflected WGSL shader ([vignette_grade.wgsl](./examples/showcase/shaders/vignette_grade.wgsl)),
+`flash_burn` and `slide_switch` transitions, nested `vstack`/`hstack`/`spacer`
+text layouts with animated variable-font weight and staggered letter/word/line
+transitions, keyframes, expressions, H.264 encode caps, and two-track audio
+mixing.
+
+```bash
+cargo run --release -- examples/showcase/showcase.kdl
+# → examples/showcase/output.mp4
 ```
 
 ## Input Formats

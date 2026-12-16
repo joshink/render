@@ -1998,6 +1998,19 @@ mod tests {
         }
         assert!(fixture_count > 0, "expected fixtures in tests/fixtures/");
 
+        // 1b. Showcase demo spec and custom WGSL shader must also validate.
+        let showcase_spec = load_spec_file(&root.join("examples/showcase/showcase.kdl"))
+            .expect("showcase.kdl failed to parse");
+        finalize_spec(showcase_spec).expect("showcase.kdl failed validation");
+        let showcase_wgsl =
+            std::fs::read_to_string(root.join("examples/showcase/shaders/vignette_grade.wgsl"))
+                .expect("vignette_grade.wgsl unreadable");
+        let module = parse_and_validate_wgsl("vignette_grade", &showcase_wgsl)
+            .expect("vignette_grade.wgsl failed WGSL validation");
+        reflect_custom_params_layout("vignette_grade", &module, 3, 1024)
+            .expect("vignette_grade.wgsl failed uniform reflection")
+            .expect("vignette_grade.wgsl expected CustomParams layout");
+
         // 2. Every complete JSON / KDL spec block in documentation must pass validation.
         let mut doc_spec_count = 0;
         for rel in [

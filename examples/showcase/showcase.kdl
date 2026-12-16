@@ -1,0 +1,243 @@
+// NOCTURNE — full-capability showcase reel (1280x720, 30fps, 10s).
+// Exercises multi-track compositing, blend modes, presets, 3D LUTs, built-in
+// effects, custom WGSL shaders (naga-reflected non-alphabetical struct with
+// vec3), transitions, stack text layouts, variable font axes, staggered
+// entrance/exit animations, keyframes, expressions, encode settings, and
+// multi-track audio mixing.
+//
+// Run from repo root:
+//   cargo run --release -- examples/showcase/showcase.kdl
+
+composition width=1280 height=720 fps=30 duration=10.0
+
+output "examples/showcase/output.mp4" {
+    encode crf=25 preset="slow" max_bitrate="3M"
+}
+
+// ── Assets ───────────────────────────────────────────────────────────────────
+
+image  "alley"      path="examples/showcase/assets/scene_alley.jpg"
+image  "pavilion"   path="examples/showcase/assets/scene_pavilion.jpg"
+image  "prism"      path="examples/showcase/assets/scene_prism.jpg"
+image  "badge"      path="examples/showcase/assets/badge.png"
+font   "inter"      path="fonts/Inter-VF.ttf"
+lut    "teal_amber" path="examples/showcase/assets/cinematic_teal.cube"
+shader "vignette"   path="examples/showcase/shaders/vignette_grade.wgsl"
+audio  "pad"        path="examples/showcase/assets/soundtrack.m4a"
+audio  "chime"      path="examples/showcase/assets/chime.m4a"
+
+// ── Reusable preset & KDL defs ───────────────────────────────────────────────
+
+preset "cinema_grade" {
+    input "lut_amount" type="float" default=0.75
+    input "glow_power" type="float" default=0.45
+    lut  lut="teal_amber" amount="$lut_amount"
+    glow intensity="$glow_power" radius=5.0 threshold=0.55
+}
+
+def "rise_letters" {
+    enter "rise" granularity="letter" delay=0.014 dur=0.38 easing="ease_out" {
+        from opacity=0.0 {
+            offset 0 24
+        }
+    }
+}
+
+def "fade_words_out" {
+    exit "drift" granularity="word" delay=0.04 dur=0.4 easing="ease_in" {
+        from opacity=0.0 {
+            offset 0 -18
+        }
+    }
+}
+
+// ── Track 0: Visual scenes & transitions ─────────────────────────────────────
+
+track "scenes" {
+    // Scene 1: Blue-hour rain alley — Ken Burns zoom + preset (3D LUT + glow)
+    media "s1_alley" 3.5 asset="alley" scale_mode="fill" {
+        transform {
+            scale (expr)"1.0 + 0.08 * (clip_time / clip.duration)"
+            position (expr)"[comp.width * 0.5, comp.height * 0.5 + 14.0 * (clip_time / clip.duration)]"
+        }
+        fx {
+            preset preset="cinema_grade" lut_amount=0.8 glow_power=0.55
+        }
+    }
+
+    // Scene 2: Desert pavilion — keyframed drift + bloom + subtle film grain
+    media "s2_pavilion" 3.5 asset="pavilion" scale_mode="fill" {
+        transform {
+            scale {
+                key 0.0 1.07 ease="ease_in_out"
+                key 3.5 1.01
+            }
+            position {
+                key 0.0 618 360 ease="ease_in_out"
+                key 3.5 654 352
+            }
+        }
+        fx {
+            bloom bloomIntensity=0.42 bloomRadius=7.0 bloomThreshold=0.55 bloomKnee=0.35
+            film_grain amount=0.035 size=1.1 speed=1.0
+        }
+    }
+
+    // Scene 3: Fluted glass prism — animated radial chromatic aberration + hue drift + bloom
+    media "s3_prism" 3.0 asset="prism" scale_mode="fill" {
+        transform {
+            scale (expr)"1.06 - 0.06 * (clip_time / clip.duration)"
+        }
+        fx {
+            chromatic_aberration direction=0.0 centerX=0.25 centerY=0.55 intensity=(expr)"16.0 * pow(1.0 - clamp(clip_time / 1.4, 0.0, 1.0), 2.0) + 3.0"
+            hue_rotate angle=(expr)"6.0 * sin(clip_time * 1.8)"
+            bloom bloomIntensity=0.5 bloomRadius=8.0 bloomThreshold=0.5 bloomKnee=0.3
+        }
+    }
+
+    flash_burn   "t_burn"  from="s1_alley"    to="s2_pavilion" at=3.0 dur=0.95 flash_intensity=0.7 burn_intensity=1.0
+    slide_switch "t_slide" from="s2_pavilion" to="s3_prism"    at=6.5 dur=0.9  direction=0.0 gap_size=0.07 flicker_intensity=0.14
+}
+
+// ── Track 1: Screen-blended geometric emblem overlay ─────────────────────────
+
+track "emblem" start=3.6 {
+    media "mark" 3.1 asset="badge" scale_mode="natural" blend_mode="screen" {
+        transform {
+            position (expr)"[130.0, 560.0 + 6.0 * sin(clip_time * 2.4)]"
+            scale 0.42
+            rotation (expr)"clip_time * 18.0"
+            opacity {
+                key 0.0  0.0 ease="ease_out"
+                key 0.5  0.65
+                key 2.5  0.65 ease="ease_in"
+                key 3.1  0.0
+            }
+        }
+    }
+}
+
+// ── Track 2: Animated typography & stack layouts ─────────────────────────────
+
+track "titles" {
+    // Scene 1 title: centered in the dark upper sky, variable font weight sweep
+    text "title_s1" 2.8 offset=0.25 {
+        enter use="rise_letters"
+        exit  use="fade_words_out"
+        vstack spacing=8 align="center" {
+            padding 56 80 0 80
+            text "01  /  COMPOSITING & LUT" font="inter" size=16 color="#F5B971" {
+                axes wght=600
+            }
+            text "NOCTURNE" font="inter" size=88 color="#FFFFFF" {
+                axes wght=(expr)"300.0 + 480.0 * clamp(clip_time / 1.0, 0.0, 1.0)"
+            }
+            text "GPU-accelerated motion in one KDL spec" font="inter" size=20 color="#E2ECF5E0" {
+                axes wght=380
+            }
+        }
+    }
+
+    // Scene 2 caption: left-aligned over the serene twilight sky
+    text "title_s2" 2.75 offset=0.65 {
+        enter "slide" granularity="word" delay=0.045 dur=0.4 easing="ease_out" {
+            from opacity=0.0 {
+                offset -22 0
+            }
+        }
+        exit use="fade_words_out"
+        vstack spacing=14 align="left" {
+            padding 120 560 0 84
+            hstack spacing=12 align="center" {
+                text "02" font="inter" size=18 color="#F5B971" {
+                    axes wght=700
+                }
+                text "SHADERS & LAYOUT" font="inter" size=17 color="#E2E8F0B8" {
+                    axes wght=500
+                }
+            }
+            text "Form & Light" font="inter" size=68 color="#FFFFFF" {
+                axes wght=640
+            }
+            spacer 4
+            text "Keyframed transforms, optical bloom, and custom WGSL shaders reflected by name." font="inter" size=22 color="#E2E8F0CC" {
+                axes wght=350
+            }
+        }
+    }
+
+    // Scene 3 outro: nested hstack + spacer pushing copy into the matte-black right half
+    text "title_s3" 2.55 offset=0.6 {
+        enter "lines" granularity="line" delay=0.1 dur=0.5 easing="ease_out" {
+            from opacity=0.0 {
+                offset 0 24
+            }
+        }
+        exit "out" granularity="line" delay=0.05 dur=0.4 easing="ease_in" {
+            from opacity=0.0
+        }
+        hstack align="center" {
+            padding 0 84 0 84
+            spacer 480
+            vstack spacing=14 align="left" {
+                text "03  /  PRISM & AUDIO" font="inter" size=17 color="#7DD3FC" {
+                    axes wght=600
+                }
+                text "render" font="inter" size=88 color="#FFFFFF" {
+                    axes wght=(expr)"500.0 + 260.0 * (0.5 + 0.5 * sin(clip_time * 2.6))"
+                }
+                text "WebGPU  ·  WGSL  ·  KDL" font="inter" size=22 color="#FFFFFFC8" {
+                    axes wght=400
+                }
+            }
+        }
+    }
+}
+
+// ── Track 3: Full-timeline adjustment clip (custom WGSL shader) ──────────────
+
+track "grade" {
+    effect "global_grade" 10.0 shader="vignette" vignette_strength=0.42 feather=0.58 {
+        params {
+            letterbox {
+                key 0.0  0.11 ease="ease_out"
+                key 1.0  0.065
+                key 9.0  0.065 ease="ease_in"
+                key 10.0 0.11
+            }
+            tint 1.03 1.00 0.96
+        }
+    }
+}
+
+// ── Track 4: Cinema fade-in and fade-out veils ───────────────────────────────
+
+track "veils" {
+    solid "fade_in" 0.5 color="#000000" {
+        transform {
+            opacity {
+                key 0.0 1.0 ease="ease_out"
+                key 0.5 0.0
+            }
+        }
+    }
+    solid "fade_out" 0.65 offset=8.85 color="#000000" {
+        transform {
+            opacity {
+                key 0.0  0.0 ease="ease_in"
+                key 0.65 1.0
+            }
+        }
+    }
+}
+
+// ── Audio tracks ─────────────────────────────────────────────────────────────
+
+audio_track "music" start=0.0 {
+    clip "ambient_pad" asset="pad" dur=10.0 trim_start=0.4
+}
+
+audio_track "accents" start=0.0 {
+    clip "chime_1" asset="chime" offset=2.95 dur=1.4
+    clip "chime_2" asset="chime" offset=2.1  dur=1.4
+}
