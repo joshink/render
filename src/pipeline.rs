@@ -1978,4 +1978,63 @@ mod tests {
         assert_eq!(json["composition"]["label"], "hello");
         assert_eq!(json["flag"], true);
     }
+
+    #[test]
+    fn documented_specs_and_fixtures_validate() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+
+        // 1. Every .json and .kdl fixture in tests/fixtures/ must parse and pass validation.
+        let mut fixture_count = 0;
+        for entry in std::fs::read_dir(root.join("tests/fixtures")).unwrap() {
+            let path = entry.unwrap().path();
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if ext == "json" || ext == "kdl" {
+                let raw = load_spec_file(&path)
+                    .unwrap_or_else(|e| panic!("fixture {:?} failed to parse: {}", path, e));
+                finalize_spec(raw)
+                    .unwrap_or_else(|e| panic!("fixture {:?} failed validation: {}", path, e));
+                fixture_count += 1;
+            }
+        }
+        assert!(fixture_count > 0, "expected fixtures in tests/fixtures/");
+
+        // 2. Every complete JSON / KDL spec block in documentation must pass validation.
+        let mut doc_spec_count = 0;
+        for rel in [
+            "README.md",
+            "SPEC.md",
+            "KDL.md",
+            ".claude/skills/render/SKILL.md",
+        ] {
+            let text = std::fs::read_to_string(root.join(rel)).unwrap();
+            let mut rest = text.as_str();
+            while let Some(start) = rest.find("```") {
+                rest = &rest[start + 3..];
+                let Some(nl) = rest.find('\n') else { break };
+                let lang = rest[..nl].trim();
+                rest = &rest[nl + 1..];
+                let Some(end) = rest.find("```") else { break };
+                let code = &rest[..end];
+                rest = &rest[end + 3..];
+
+                if lang == "json" && code.contains("\"version\"") && code.contains("\"tracks\"") {
+                    let raw = spec_json_from_str(code, false)
+                        .unwrap_or_else(|e| panic!("{rel} JSON example failed to parse: {e}"));
+                    finalize_spec(raw)
+                        .unwrap_or_else(|e| panic!("{rel} JSON example failed validation: {e}"));
+                    doc_spec_count += 1;
+                } else if lang == "kdl" && code.contains("composition") && code.contains("output") {
+                    let raw = spec_json_from_str(code, true)
+                        .unwrap_or_else(|e| panic!("{rel} KDL example failed to parse: {e}"));
+                    finalize_spec(raw)
+                        .unwrap_or_else(|e| panic!("{rel} KDL example failed validation: {e}"));
+                    doc_spec_count += 1;
+                }
+            }
+        }
+        assert!(
+            doc_spec_count >= 4,
+            "expected at least 4 complete documented specs, found {doc_spec_count}"
+        );
+    }
 }

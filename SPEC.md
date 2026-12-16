@@ -1,34 +1,23 @@
-# Render — Input & Interface Specification
+# Render Specification
 
-This document is the formal, normative specification for the **Render** engine's
-external interface. It defines:
+Normative reference for the `render` CLI, JSON schema, dynamic value system,
+built-in shader catalogs, and custom WGSL contract.
 
-1. The command-line interface (arguments, overrides, exit behaviour).
-2. The render specification — the JSON document that describes a composition.
-3. The dynamic value system (literals, keyframes, and the expression DSL).
-4. The built-in effect, transition, and shader catalogs.
-5. The output formats and the debug-run layout.
-
-The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHOULD**, **MAY**, and
-**OPTIONAL** are used in the sense of RFC 2119.
-
-Unless stated otherwise, every numeric field is a [Dynamic Value](#4-dynamic-values)
-— it accepts a constant, a keyframe array, or an expression object
-interchangeably.
+Unless noted otherwise, numeric fields accept any [Dynamic Value](#4-dynamic-values)
+(constant, keyframe array, or expression object).
 
 ---
 
-## 1. System Overview
+## 1. Overview
 
-Render is a headless, GPU-accelerated engine. It reads a single declarative JSON
-specification, resolves its assets, evaluates the timeline frame-by-frame on the
-GPU (via WebGPU / `wgpu` compute pipelines), and writes a static image or an
-H.264/AAC video.
+`render` reads one declarative specification (`.json` or `.kdl`), resolves its
+assets, evaluates tracks and shaders on the GPU via `wgpu`, and writes a still
+image or H.264/AAC MP4.
 
-```
-  spec.json ─┐
-             ├─▶ Render engine (wgpu) ─▶ output.png / output.mp4 ─▶ [local | S3 | GCS | signed URL]
-  assets ────┘
+```text
+spec.json | spec.kdl ─┐
+                      ├─▶ render (wgpu) ─▶ .png / .jpg / .mp4 ─▶ local | s3:// | gs:// | mux:// | http(s):// PUT
+assets ───────────────┘
 ```
 
 ---
@@ -37,79 +26,69 @@ H.264/AAC video.
 
 ### 2.1 Synopsis
 
-```
+```bash
 render [OPTIONS] <SPEC_PATH>
 render serve [OPTIONS]
 ```
 
-The binary is named `render`. In one-shot mode, one `.json` or `.kdl` render
-specification is processed per invocation. `render serve` runs an HTTP job
-server (see `README.md`).
-
 ### 2.2 Options
 
-| Flag | Argument | Required | Description |
-| :--- | :--- | :--- | :--- |
-| `<SPEC_PATH>` | path | yes¹ | Positional path to the `.json` or `.kdl` spec. |
-| `-i`, `--input` | path | yes¹ | Alternative to the positional argument. Takes precedence if both are given. |
-| `--debug` | dir | no | Enables debug mode; writes a numbered run folder under `dir` (see §6.2). |
-| `-I`, `--include` | path | no | Extra directory or `.wgsl` file to scan for custom shaders. Repeatable. |
-| `-o`, `--output` | string | no | Overrides the spec's `output` path (preserves `credentials`/`encode` when `output` is an object). |
-| `--width` | int | no | Overrides `composition.width`. |
-| `--height` | int | no | Overrides `composition.height`. |
-| `--fps` | int | no | Overrides `composition.fps`. |
-| `--duration` | float | no | Overrides `composition.duration`. |
-| `--set` | `key=value` | no | Overrides an arbitrary dotted spec path (e.g. `--set composition.fps=60`). Repeatable. |
-| `--emit-json` | flag | no | Prints the resolved spec JSON (after KDL transpilation and overrides) to `stdout` and exits without rendering. |
-| `--aws-key` | string | no | AWS access key id, used for `s3://` outputs. |
-| `--aws-secret` | string | no | AWS secret access key. |
-| `--gcs-key` | string | no | GCS HMAC access key, used for `gs://` outputs. |
-| `--gcs-secret` | string | no | GCS HMAC secret. |
-| `--mux-token-id` | string | no | Mux API token ID, used for `mux://` outputs. |
-| `--mux-token-secret` | string | no | Mux API token secret. |
+One-shot mode (requires `<SPEC_PATH>` or `-i/--input`):
 
-¹ A spec path **MUST** be supplied either positionally or via `-i/--input`.
+| Flag | Argument | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `<SPEC_PATH>` | path | — | Positional path to a `.json` or `.kdl` spec. |
+| `-i`, `--input` | path | — | Spec path (takes precedence over positional arg). |
+| `-o`, `--output` | string | — | Overrides `output` (or `output.path` when `output` is an object). |
+| `--width` | int | — | Overrides `composition.width`. |
+| `--height` | int | — | Overrides `composition.height`. |
+| `--fps` | int | — | Overrides `composition.fps`. |
+| `--duration` | float | — | Overrides `composition.duration`. |
+| `--set` | `key=value` | — | Overrides an arbitrary dotted JSON path. Repeatable. |
+| `--emit-json` | flag | false | Prints resolved spec JSON to `stdout` and exits without rendering. |
+| `--debug` | dir | — | Writes a numbered debug run folder under `dir` (§6.2). |
+| `-I`, `--include` | path | — | Extra directory or `.wgsl` file for custom shaders. Repeatable. Global. |
+| `--aws-key`, `--aws-secret` | string | — | S3 credential overrides. Global. |
+| `--gcs-key`, `--gcs-secret` | string | — | GCS HMAC credential overrides. Global. |
+| `--mux-token-id`, `--mux-token-secret` | string | — | Mux API credential overrides. Global. |
+
+`render serve` options (also accepts the global flags above):
+
+| Flag | Argument | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--host` | string | `127.0.0.1` | Bind address. |
+| `--port` | u16 | `8080` | Listen port. |
+| `--concurrency` | usize | `1` | Render worker thread count. |
+| `--queue-capacity` | usize | `64` | Max queued jobs before returning `503`. |
 
 ### 2.3 Overrides
 
-Overrides are applied to the raw JSON **before** deserialization, so they may
-introduce or replace any field. `--set key=value` splits on the first `=`; the
-key is a dot-separated path into the JSON object tree, and the value is coerced
-to an integer, float, boolean, `null`, or string (in that order). Quoted values
-(`"…"` or `'…'`) are always treated as strings. The convenience flags `-o`,
-`--width`, `--height`, `--fps`, and `--duration` are shorthand for the
-corresponding `--set` paths.
+Overrides apply to the parsed JSON before deserialization and validation.
+`--set key=value` splits on the first `=`, walks/creates intermediate objects
+along `.`-separated keys, and coerces values in order: integer → float →
+boolean → `null` → string. Values wrapped in `"..."` or `'...'` stay strings.
 
-### 2.4 Exit Behaviour & Logging
+### 2.4 Exit Codes & Logging
 
-| Code | Meaning |
-| :--- | :--- |
-| `0` | Render completed and all outputs (including any remote upload) succeeded. |
-| `1` | Any failure: missing arguments, spec parse/validation error, asset/font/LUT/shader error, GPU setup error, FFmpeg encode failure, or upload failure. |
+- `0`: render and any remote upload succeeded.
+- `1`: any failure (bad arguments, spec parse/validation error, missing asset/font/LUT/shader, WGSL error, GPU error, FFmpeg failure, or upload failure).
 
-Diagnostic logs are written to `stderr` (and mirrored to `logs.txt` under
-`--debug`), leaving `stdout` reserved for machine-readable output (`--emit-json`
-and `mux://` asset IDs). Log verbosity defaults to `info` (with noisy GPU/HTTP
-internals dampened to `warn`) and can be configured via `RUST_LOG` (e.g.
-`RUST_LOG=debug` or `RUST_LOG=info,wgpu=debug`).
+Diagnostic logs write to `stderr` (and to `logs.txt` under `--debug`), keeping
+`stdout` clean for `--emit-json` and `mux://` asset IDs. Log filtering follows
+`RUST_LOG` (default `info`, with `wgpu`, `wgpu_core`, `wgpu_hal`, `naga`,
+`ureq`, and `rustls` dampened to `warn` unless raised explicitly).
 
 ### 2.5 Library & Asset Resolution
 
-Render loads dynamic resources at runtime: the compositor shader
-(`compositor.wgsl`), the built-in effect/transition shaders, and the bundled
-fonts. It locates the `library/` directory by checking, in order:
+`library/` is resolved in order:
 
-1. **`RENDER_LIBRARY_PATH`** — if set and pointing at an existing directory, it
-   is used directly.
-2. **`./library`** — relative to the current working directory, if it contains
-   `compositor.wgsl`.
-3. **Executable-relative** — walking up parent directories from the binary's
-   location until a `library/` containing `compositor.wgsl` is found.
+1. `RENDER_LIBRARY_PATH` (if set to an existing directory).
+2. `./library` (if it contains `compositor.wgsl`).
+3. Executable-relative: walking parent directories from the binary for
+   `library/compositor.wgsl`.
 
-If none match, the engine falls back to the literal path `library` and will
-abort when the compositor shader cannot be read. Asset paths declared in the
-spec are first tried as-is, then resolved relative to `library/` (with
-`library/` and `fonts/` prefixes stripped as needed).
+Local asset paths are checked as-is, then under `library/`, then with a leading
+`library/` or `fonts/` prefix stripped against `library/` or `library/fonts/`.
 
 ---
 
@@ -119,277 +98,212 @@ spec are first tried as-is, then resolved relative to `library/` (with
 
 | Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
-| `version` | string | yes | Schema version. Currently `"1.0"`. |
-| `output` | string \| [Output](#32-output) | yes | Destination. A bare string is the path; an object additionally carries credentials. |
-| `composition` | [Composition](#33-composition) | yes | Canvas dimensions and timing. |
-| `assets` | map<string, [Asset](#34-assets)> | yes | Named external resources, keyed by id. |
-| `tracks` | [Track](#35-tracks)[] | yes | Z-ordered visual layers (index `0` is the backmost). |
+| `version` | string | yes | Schema version (`"1.0"`). |
+| `output` | string \| [Output](#32-output) | yes | Destination path/URI, plus optional credentials and encode settings. |
+| `composition` | [Composition](#33-composition) | yes | Canvas size, frame rate, and duration. |
+| `assets` | map<string, [Asset](#34-assets)> | yes | Named external inputs keyed by id. |
+| `tracks` | [Track](#35-tracks)[] | yes | Z-ordered visual layers (`0` = backmost). |
 | `presets` | [Preset](#310-presets)[] | no | Reusable compound effects. |
-| `audio_tracks` | [AudioTrack](#311-audio-tracks)[] | no | Parallel audio mix lanes. |
+| `audio_tracks` | [AudioTrack](#311-audio-tracks)[] | no | Parallel audio tracks. |
 
 ### 3.2 Output
 
-`output` is either a string (the destination path) or an object:
+String path/URI, or object:
 
 | Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
-| `path` | string | yes | Destination path or URL. |
-| `credentials` | object | no | `{ "key", "secret", "region" }`, all optional. Used for `s3://` / `gs://` / `mux://` uploads; CLI credential flags act as fallbacks. For `mux://`, `key` is the Mux token ID and `secret` is the Mux token secret. |
-| `encode` | [Encode](#encode-settings) | no | H.264 encode settings for video output. Ignored for stills. |
+| `path` | string | yes | Destination path or URI. Must be non-empty. |
+| `credentials` | object | no | `{ "key", "secret", "region" }` (all optional). |
+| `encode` | [Encode](#encode-settings) | no | H.264 encode settings (`.mp4` / `mux://` only). |
 
-The output **target** is chosen by the scheme of the path:
+Schemes and credential lookup order (spec `credentials` → CLI flags → env vars):
 
-* No scheme — written to the local filesystem.
-* `s3://bucket/key` — uploaded to S3 (credentials from `credentials`, then `--aws-*`).
-* `gs://bucket/key` — uploaded to Google Cloud Storage (credentials from `credentials`, then `--gcs-*`).
-* `http://…` / `https://…` — uploaded with an HTTP `PUT` (signed-URL style).
-* `mux://` — uploaded to [Mux Video](https://mux.com) via the Direct Uploads API. The engine creates a one-time signed upload, `PUT`s the video to it, then prints the resulting Mux **asset ID** to stdout. It does not wait for the asset to finish processing — poll the asset (`GET /video/v1/assets/{id}`) yourself for `ready` status and playback IDs. Credentials come from `credentials` (`key` = token ID, `secret` = token secret), then `--mux-token-id` / `--mux-token-secret`, then `MUX_TOKEN_ID` / `MUX_TOKEN_SECRET`. The path after `mux://` is ignored — Mux assigns the asset ID.
+| Scheme | Behavior & Env Fallback |
+| :--- | :--- |
+| *(none)* | Local filesystem path. Rejected (`422`) in `render serve`. |
+| `s3://bucket/key` | S3 streaming PUT. Env: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` / `AWS_DEFAULT_REGION` (default `us-east-1`). |
+| `gs://bucket/key` | GCS S3-interop PUT. Env: `GCS_*` → `GCP_*` → `AWS_*` (region default `auto`). |
+| `http://`, `https://` | Signed-URL HTTP `PUT`. |
+| `mux://...` | Mux Direct Upload API. `key` = token ID, `secret` = token secret; env: `MUX_TOKEN_ID`, `MUX_TOKEN_SECRET`. Always encodes video; returns Mux asset ID (or `upload:<id>` if still pending) on `stdout` / job `output`. |
 
-The output **format** is chosen by the path's file extension, ignoring any query
-string: `.mp4` produces a video; any other extension (`.png`, `.jpg`) produces a
-single still rendered at timeline `t = 0`. The `mux://` scheme always implies a
-video (Mux does not ingest stills).
+Format is chosen from `path` (ignoring query strings): `.mp4` or `mux://`
+renders video; any other extension (`.png`, `.jpg`, …) renders the still frame
+at `t = 0`.
 
-#### Encode settings
+#### Encode Settings
 
-For video output, the optional `encode` object tunes the H.264 encode. Every
-field is optional; absent fields keep x264's defaults (CRF 23, preset
-`medium`, no bitrate cap).
+All fields are optional (defaults: x264 CRF 23, preset `medium`, uncapped):
 
-| Field | Type | Required | Description |
+| Field | Type | Validation | Description |
 | :--- | :--- | :--- | :--- |
-| `crf` | int | no | x264 Constant Rate Factor, `0` (lossless) – `51` (worst). Higher means a smaller file at lower quality; 23 is the default, 28 is a reasonable "smaller intermediate" choice. |
-| `preset` | string | no | x264 speed/compression trade-off: `ultrafast`, `superfast`, `veryfast`, `faster`, `fast`, `medium`, `slow`, `slower`, `veryslow`, or `placebo`. Slower presets compress better at the same quality. |
-| `max_bitrate` | string | no | Peak-bitrate cap, e.g. `"12M"` or `"8000k"` (a bare number is bits/s). Applied as ffmpeg `-maxrate` with a 2× `-bufsize` VBV window; quality degrades as needed to stay under the cap. |
+| `crf` | int | `0..=51` | Constant Rate Factor (lower = higher quality / larger file). |
+| `preset` | string | x264 preset name | `ultrafast`, `superfast`, `veryfast`, `faster`, `fast`, `medium`, `slow`, `slower`, `veryslow`, `placebo`. |
+| `max_bitrate` | string | positive number + optional `k`/`M` | Peak bitrate cap (`-maxrate` with 2× `-bufsize`), e.g. `"12M"`, `"8000k"`. |
 
-```json
-"output": { "path": "out.mp4", "encode": { "crf": 28, "max_bitrate": "12M" } }
-```
-
-Per-frame stochastic effects — `film_grain`, heavy `noise` — re-randomize every
-frame, which defeats H.264 inter-frame prediction and can push the default
-encode to tens of Mbps (a 1080p render can balloon from tens of MB to
-gigabytes). The engine warns after the encode when the effective bitrate is far
-above what the resolution and frame rate normally need. For `mux://` output the
-size only costs upload time (Mux re-encodes for delivery); for direct `.mp4`
-files, cap it with `crf` and/or `max_bitrate`.
+Per-frame noise effects (`film_grain`, animated dithering) defeat H.264
+inter-frame compression and can produce very large files; cap them with `crf`
+and/or `max_bitrate`. The engine logs final file size and bitrate after
+encoding and warns when bitrate is unusually high for the resolution and fps.
 
 ### 3.3 Composition
 
-| Field | Type | Required | Description |
+| Field | Type | Constraints | Description |
 | :--- | :--- | :--- | :--- |
-| `width` | int | yes | Canvas width in pixels. |
-| `height` | int | yes | Canvas height in pixels. |
-| `fps` | int | yes | Frames per second (used for video output and frame indexing). |
-| `duration` | float | yes | Total composition length in seconds. |
+| `width` | int | `> 0` (serve: `<= 7680`) | Canvas width in pixels. |
+| `height` | int | `> 0` (serve: `<= 7680`) | Canvas height in pixels. |
+| `fps` | int | `> 0` (serve: `<= 120`) | Frames per second. |
+| `duration` | float | finite, `>= 0` (serve: `<= 3600`, frames `<= 180000`) | Composition length in seconds. |
 
 ### 3.4 Assets
 
-`assets` maps a unique id to an asset definition. The `type` field is the
-discriminator.
+Discriminated by `type`:
 
 | `type` | Fields | Notes |
 | :--- | :--- | :--- |
 | `image` | `path` | Still image. |
-| `video` | `path` | Currently sampled as a still image for the visual track; its audio is usable via audio tracks. |
-| `audio` | `path` | Audio source for audio tracks. |
-| `shader` | `path` | A `.wgsl` file compiled into a custom effect/transition pipeline keyed by the asset id. |
-| `lut` | `path` | A `.cube` (1D or 3D) or HALD CLUT image for the `lut` effect. |
-| `font` | `path` | A `.ttf`/`.otf` file (local path or URL). |
+| `video` | `path` | Sampled as a still image on visual tracks; full audio works on `audio_tracks`. |
+| `audio` | `path` | Audio source for `audio_tracks`. |
+| `shader` | `path` | `.wgsl` file compiled as an effect or transition shader keyed by asset id. |
+| `lut` | `path` | `.cube` (1D or 3D) or HALD CLUT image for the `lut` effect. |
+| `font` | `path` | `.ttf` / `.otf` file. |
 
-Any `path` beginning with `http://` or `https://` is downloaded and cached
-locally before use, for every asset type. The cache directory defaults to
-`RENDER_CACHE_DIR` → `$XDG_CACHE_HOME/render` → `$HOME/.cache/render` →
-`<tmp>/render-cache`, with LRU eviction (`RENDER_CACHE_MAX_BYTES`, default
-10 GiB) and a per-download size cap (`RENDER_MAX_DOWNLOAD_BYTES`, default
-512 MiB).
+Any `http://` or `https://` `path` is downloaded and cached locally before
+rendering:
+- Cache dir: `RENDER_CACHE_DIR` → `$XDG_CACHE_HOME/render` → `$HOME/.cache/render` → `<tmp>/render-cache`.
+- Total cache cap (LRU eviction): `RENDER_CACHE_MAX_BYTES` (default 10 GiB).
+- Single-download cap: `RENDER_MAX_DOWNLOAD_BYTES` (default 512 MiB).
 
 ### 3.5 Tracks
 
-A track is a Z-ordered layer holding a sequence of clips and optional
-transitions.
-
 | Field | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `id` | string | yes | — | Unique track id. |
-| `start` | float | no | `0.0` | Time offset (seconds) at which the track's first clip begins. |
-| `clips` | [Clip](#36-clips)[] | yes | — | Sequential clips. |
+| `id` | string | yes | — | Track id. |
+| `start` | float | no | `0.0` | Start offset in seconds. |
+| `clips` | [Clip](#36-clips)[] | yes | — | Sequential, non-overlapping clips. |
 | `transitions` | [Transition](#39-transitions)[] | no | `[]` | Transitions between clips on this track. |
 
-Clips on a single track are laid out **sequentially** and **MUST NOT** overlap.
-Each clip's absolute start is `track.start + Σ(previous durations) + Σ(offsets)`.
-To overlay content, place it on separate, higher-indexed tracks.
+Clip start time is `track.start + Σ(previous durations) + Σ(offsets)`. Place
+overlapping layers on higher-indexed tracks.
 
 ### 3.6 Clips
 
 | Field | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `id` | string | yes | — | Unique clip id. |
+| `id` | string | yes | — | Unique clip id within its track. |
 | `type` | enum | yes | — | `media`, `solid`, `text`, or `effect`. |
-| `duration` | float | yes | — | On-screen duration in seconds. |
-| `offset` | float | no | `0.0` | Non-negative gap before this clip starts, relative to the previous clip's end. |
-| `trim_start` | float | no | `0.0` | In-point within the source media, in seconds. |
-| `asset` | string | for `media` | — | Asset id to render. |
-| `scale_mode` | enum | no | `"fit"` | `fit`, `fill`, `natural`, or `stretch` (see §3.7). |
-| `solid_params` | object | for `solid` | — | `{ "color": [r,g,b,a] }`, each component `0.0–1.0`. |
-| `text_params` | [TextParams](#312-text) | for `text` | — | Text content / layout. |
+| `duration` | float | yes | — | Duration in seconds (finite, `> 0`). |
+| `offset` | float | no | `0.0` | Gap before clip start in seconds (`>= 0`). |
+| `trim_start` | float | no | `0.0` | Source in-point in seconds (`>= 0`). |
+| `asset` | string | for `media` | — | Asset id (`image` or `video`). |
+| `scale_mode` | enum | no | `"fit"` | `fit`, `fill`, `natural`, or `stretch` (§3.7). |
+| `solid_params` | object | for `solid` | — | `{ "color": [r, g, b, a] }` (`0.0–1.0`). |
+| `text_params` | [TextParams](#312-text) | for `text` | — | Text content or layout tree. |
 | `transform` | [Transform](#313-transform) | no | — | Position, scale, rotation, opacity. |
-| `effects` | [Effect](#38-effects)[] | no | `[]` | Ordered post-processing chain. |
-| `blend_mode` | enum | no | `"normal"` | Compositing mode (see §3.7). |
-| `shader` | string | no | — | Custom shader asset id overriding the default renderer. |
-| `preset` | string | no | — | Preset name (for `effect`-type adjustment clips). |
-| `params` | map | no | — | Parameters for the custom `shader` / `preset`. |
+| `effects` | [Effect](#38-effects)[] | no | `[]` | Post-processing chain applied in clip space. |
+| `blend_mode` | enum | no | `"normal"` | Compositing blend mode (§3.7). |
+| `shader` | string | no | — | Shader id for `effect` clips. |
+| `preset` | string | no | — | Preset name for `effect` clips. |
+| `params` | map | no | — | Parameters for an `effect` clip's `shader` / `preset`. |
 
 ### 3.7 Enumerations
 
-**`scale_mode`** (media scaling):
-
-| Value | Behaviour |
-| :--- | :--- |
-| `fit` | Uniform scale to fit inside the canvas (letterboxed). |
-| `fill` | Uniform scale to cover the canvas (cropped). |
-| `natural` | Source resolution, centered, no scaling. |
-| `stretch` | Non-uniform scale to exactly fill the canvas. |
-
-**`blend_mode`** (Photoshop-style): `normal`, `multiply`, `screen`, `overlay`,
-`darken`, `lighten`, `color_dodge`, `color_burn`, `hard_light`, `soft_light`,
-`difference`, `exclusion`.
+- **`scale_mode`**: `fit` (uniform fit / letterbox), `fill` (uniform cover / crop), `natural` (1:1 pixels, centered), `stretch` (non-uniform fill).
+- **`blend_mode`**: `normal`, `multiply`, `screen`, `overlay`, `darken`, `lighten`, `color_dodge`, `color_burn`, `hard_light`, `soft_light`, `difference`, `exclusion`.
 
 ### 3.8 Effects
 
-Each entry in a clip's `effects` array applies a filter to the clip in order.
-
 | Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
-| `type` | string | yes | Effect id — a built-in (§5), a custom shader file stem, or `"preset"`. |
-| `shader` | string | no | Shader asset id, when overriding by asset rather than `type`. |
-| `preset` | string | no | Preset name, when `type` is `"preset"`. |
-| `params` | map<string, [Dynamic Value](#4-dynamic-values)> | no | Effect parameters. |
+| `type` | string | yes | Registered effect id (§5.1), library/custom shader id (§5.3), or `"preset"`. |
+| `shader` | string | no | Explicit shader id overriding `type`. |
+| `preset` | string | no | Preset name when invoking a preset. |
+| `params` | map<string, Dynamic> | no | Effect parameters. |
 
-There are two classes of effect:
-
-* **Registered effects** (§5) carry an `EFFECTS_METADATA` block in their WGSL
-  source. Their parameters are named, typed, and have documented defaults.
-* **Custom-shader effects** (any other `.wgsl` in `library/effects/` or an
-  `--include` path) receive their parameters through the
-  [custom-parameter packing contract](#7-custom-shader-parameter-contract).
+Effects on `media`, `solid`, and `text` clips run in isolated clip space before
+blending onto lower tracks. `effect` clips act as adjustment layers over the
+accumulated canvas.
 
 ### 3.9 Transitions
 
-A transition cross-blends two adjacent clips on a track using a shader.
-
 | Field | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `id` | string | yes | — | Unique transition id. |
-| `type` | string | yes | — | Transition shader id (e.g. `"fade"`), or `"custom_shader"` paired with `shader`. |
-| `shader` | string | no | — | Explicit shader asset id. |
-| `from` | string | yes | — | Outgoing clip id. |
-| `to` | string | yes | — | Incoming clip id. |
-| `duration` | float | yes | — | Overlap length in seconds. |
-| `start` | float | no | midpoint¹ | Absolute timeline start. |
-| `params` | map<string, [Dynamic Value](#4-dynamic-values)> | no | — | Shader uniforms. |
-
-¹ Defaults to `to`'s start minus half the transition duration, so the transition
-straddles the cut. The built-in transition catalog is in §5.2.
+| `id` | string | yes | — | Transition id. |
+| `type` | string | yes | — | Transition shader id (§5.2), or `"custom_shader"` with `shader`. |
+| `shader` | string | no | — | Explicit shader id overriding `type`. |
+| `from` | string | yes | — | Outgoing clip id on the same track. |
+| `to` | string | yes | — | Incoming clip id on the same track. |
+| `duration` | float | yes | — | Overlap length in seconds (`> 0`). |
+| `start` | float | no | `to.start - duration / 2` | Absolute timeline start in seconds. |
+| `params` | map<string, Dynamic> | no | — | Shader uniforms. |
 
 ### 3.10 Presets
 
-A preset is a named, parameterised group of effects. Referencing a preset
-expands into its filters with the caller's arguments substituted.
-
 | Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
-| `name` | string | yes | Preset id, referenced by an effect's `preset` field. |
-| `inputs` | object[] | yes | Declared parameters: `{ "name", "type", "defaultValue" }`. `type` is `float`, `vec2`, or `string`. |
-| `filters` | [Effect](#38-effects)[] | yes | Effects to expand. Use `$name` in any string/param value to substitute an input. |
+| `name` | string | yes | Preset identifier. |
+| `inputs` | object[] | yes | `{ "name", "type", "defaultValue" }` (`type`: `"float"`, `"vec2"`, or passthrough). |
+| `filters` | [Effect](#38-effects)[] | yes | Effects to expand. `$name` (identifier-bounded) substitutes an input value. |
 
-Presets may reference other presets; expansion is bounded to a depth of 5.
+Presets may nest up to depth 5; cycles and deeper nesting fail validation.
 
 ### 3.11 Audio Tracks
 
 | Field | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `id` | string | yes | — | Unique track id. |
+| `id` | string | yes | — | Audio track id. |
 | `start` | float | no | `0.0` | Track start offset in seconds. |
-| `clips` | object[] | yes | — | Sequential audio clips. |
+| `clips` | object[] | yes | — | `{ id, asset, duration, offset?, trim_start? }`; `asset` must be `audio` or `video`. |
 
-Each audio clip:
-
-| Field | Type | Required | Default | Description |
-| :--- | :--- | :--- | :--- | :--- |
-| `id` | string | yes | — | Unique clip id. |
-| `asset` | string | yes | — | Id of an `audio` or `video` asset. |
-| `duration` | float | yes | — | Playback length in seconds. |
-| `offset` | float | no | `0.0` | Gap before this clip, relative to the previous clip's end. |
-| `trim_start` | float | no | `0.0` | In-point within the source audio, in seconds. |
-
-Audio clips are mixed at unity gain (no automatic attenuation) and muxed with
-the video via FFmpeg.
+Audio mixes at unity gain via FFmpeg (no automatic attenuation).
 
 ### 3.12 Text
 
-`text_params` supports two modes, selected by `kind`.
+`text_params` operates in **simple mode** (default) or **layout mode**
+(`kind: "layout"` with `body` set to a `LayoutNode` tree). Both accept optional
+`entrance` and `exit` transitions.
 
-**Simple mode** (default — `kind` omitted):
-
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `text` | string | The string to render. |
-| `font` | string | Font asset id. |
-| `font_size` | [Dynamic Value](#4-dynamic-values) | Type size in pixels. |
-| `color` | `[r,g,b,a]` | Text colour, `0.0–1.0`. |
-| `axes` | map<string, [Dynamic Value](#4-dynamic-values)> | OpenType variation axes (e.g. `"wght"`, `"wdth"`, `"slnt"`). |
-
-**Layout mode** (`kind: "layout"`): set `body` to a [LayoutNode](#312a-layout-nodes)
-tree.
-
-Both modes accept optional `entrance` and `exit`
-[text transitions](#312b-text-transitions).
+Simple mode fields: `text` (string), `font` (font asset id), `font_size`
+(Dynamic, default `16`), `color` (`[r, g, b, a]`, default white), `axes`
+(map of 4-char OpenType variation tags like `"wght"` to Dynamic values).
 
 #### 3.12a Layout Nodes
-
-A layout node arranges text and nested nodes using stack semantics.
 
 | Field | Type | Description |
 | :--- | :--- | :--- |
 | `type` (alias `kind`) | string | `vstack`, `hstack`, `zstack`, `spacer`, or `text`. |
-| `children` | LayoutNode[] | Child nodes (for stacks). |
-| `spacing` | Dynamic | Gap between children. |
-| `alignment` | string | `left`, `center`, or `right`. |
-| `padding` | Dynamic | `[top,right,bottom,left]`, `[v,h]`, or a scalar. |
-| `size` | Dynamic | Fixed extent for a `spacer`. |
-| `text` | Dynamic (string) | Content for a `text` node. |
+| `children` | LayoutNode[] | Child nodes for stacks. |
+| `spacing` | Dynamic | Gap between children (stacks). |
+| `alignment` | string | `left`, `center`, `right`, `top`, `bottom`, `top_left`, `top_right`, `bottom_left`, `bottom_right` (case-insensitive; hyphen or underscore). |
+| `padding` | Dynamic | `[top, right, bottom, left]`, `[v, h]`, or scalar. |
+| `size` | Dynamic | Fixed extent for `spacer` (omit for flexible spacer). |
+| `text` | Dynamic | String content for `text` node. |
 | `font` | string | Font asset id. |
-| `font_size` | Dynamic | Type size. |
-| `color` | Dynamic | `[r,g,b,a]`. |
-| `axes` | map<string, Dynamic> | Variation axes. |
+| `font_size` | Dynamic | Type size in pixels. |
+| `color` | Dynamic | `[r, g, b, a]` in `0.0–1.0`. |
+| `axes` | map<string, Dynamic> | OpenType variation axes. |
 
 #### 3.12b Text Transitions
-
-`entrance` and `exit` animate glyphs in/out, staggered per element.
 
 | Field | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `type` | string | yes | — | Transition label. |
-| `granularity` | string | no | `"letter"` | Stagger unit: `letter`/`character`, `word`, or `line`. |
-| `delay` | float | no | `0.0` | Per-element stagger in seconds (element index × delay). |
-| `duration` | float | yes | — | Per-element animation length. |
-| `easing` | string | no | `"linear"` | Easing curve (§4.2). |
-| `start_transform` | object | no | — | The offset state animated from (entrance) / to (exit). |
+| `granularity` | string | no | `"letter"` | `letter` / `character`, `word`, or `line`. |
+| `delay` | float | no | `0.0` | Per-unit stagger in seconds. |
+| `duration` | float | yes | — | Per-unit animation duration in seconds. |
+| `easing` | string \| `[f32; 4]` | no | `"linear"` | Named easing or cubic-bezier control points (§4.2). |
+| `start_transform` | object | no | — | `{ position_offset?: [dx, dy], scale?: f32 \| [sx, sy], rotation?: f32, opacity?: f32 }`. |
 
-`start_transform` fields: `position_offset` `[dx,dy]`, `scale` (scalar or
-`[sx,sy]`), `rotation` (degrees), `opacity` (`0.0–1.0`). At progress `0` a glyph
-sits fully at `start_transform`; at progress `1` it sits at its natural layout
-position with full opacity.
+Entrance and exit combine independently across the clip timeline: progress `0`
+sits at `start_transform`, progress `1` sits at natural layout.
 
 ### 3.13 Transform
 
-All transform fields are [Dynamic Values](#4-dynamic-values).
+All fields are dynamic:
 
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `position` | vec2 | canvas center | `[x, y]` in pixels. |
-| `scale` | vec2 \| scalar | `1.0` | `[sx, sy]` or a uniform multiplier. |
+| `position` | vec2 | `[width/2, height/2]` | Center position in pixels. |
+| `scale` | vec2 \| float | `1.0` | `[sx, sy]` or uniform multiplier. |
 | `rotation` | float | `0.0` | Degrees. |
 | `opacity` | float | `1.0` | `0.0–1.0`. |
 
@@ -397,82 +311,50 @@ All transform fields are [Dynamic Values](#4-dynamic-values).
 
 ## 4. Dynamic Values
 
-Every scalar, vector, and colour property accepts three interchangeable forms.
-
 ### 4.1 Forms
 
-**A — Constant**
-
-```json
-"scale": 1.2,
-"position": [400.0, 400.0],
-"color": [1.0, 1.0, 1.0, 1.0]
-```
-
-**B — Keyframe array** — interpolated by `clip_time`:
-
-```json
-"opacity": [
-  { "time": 0.0, "value": 0.0, "easing": "ease_out" },
-  { "time": 1.5, "value": 1.0 }
-]
-```
-
-* `time` — seconds relative to the clip start.
-* `value` — a scalar or a vector matching the property's arity.
-* `easing` — optional, on the **segment-start** keyframe (§4.2).
-
-Keyframes are sorted by `time` before evaluation. Before the first keyframe the
-first value holds; after the last, the last value holds.
-
-**C — Expression** — evaluated per frame:
-
-```json
-"position": { "expression": "[comp.width * 0.5 + 50.0 * sin(clip_time * 2.0), comp.height * 0.5]" }
-```
-
-For vector properties, the expression string is a bracketed, comma-separated
-list `"[exprX, exprY]"`; each component is evaluated independently (commas inside
-nested function calls are respected).
+1. **Constant**: `1.2`, `[400.0, 400.0]`, `[1.0, 1.0, 1.0, 1.0]` (vector fields also accept per-element dynamic values or a scalar broadcast).
+2. **Keyframe array** (sorted by `time`, relative to clip start; clamps before first / after last):
+   ```json
+   [
+     { "time": 0.0, "value": 0.0, "easing": "ease_out" },
+     { "time": 1.5, "value": 1.0 }
+   ]
+   ```
+   `easing` applies to the segment starting at that keyframe.
+3. **Expression**: `{ "expression": "comp.width * 0.5 + 50.0 * sin(clip_time * 2.0)" }`. Vector expressions use bracketed comma-separated components: `"[exprX, exprY]"`.
 
 ### 4.2 Easing
 
-`easing` is either a named curve or a 4-element cubic-bézier control array
-`[x1, y1, x2, y2]` (CSS `cubic-bezier` semantics, fixed endpoints `(0,0)`/`(1,1)`).
+Accepts a named curve or a CSS cubic-bezier array `[x1, y1, x2, y2]` (endpoints
+`(0,0)` and `(1,1)`):
 
 | Name | Curve |
 | :--- | :--- |
-| `linear` | identity (also the fallback for unknown names) |
-| `ease_in` | `t²` |
-| `ease_out` | `t·(2−t)` |
-| `ease_in_out` | `t²·(3−2t)` (smoothstep) |
+| `linear` | `t` (fallback for unknown names) |
+| `ease_in` / `ease-in` | `t²` |
+| `ease_out` / `ease-out` | `t·(2 − t)` |
+| `ease_in_out` / `ease-in-out` | `t²·(3 − 2t)` |
 
 ### 4.3 Expression DSL
 
-Expressions are evaluated with [`evalexpr`](https://crates.io/crates/evalexpr).
+Evaluated via `evalexpr`.
 
-**Operators:** `+`, `-`, `*`, `/`, `%`, plus the comparison/logical operators
-provided by `evalexpr`.
+- **Operators**: `+`, `-`, `*`, `/`, `%`, comparison and boolean operators (use `pow(x, y)` for exponentiation).
+- **Constant**: `pi`.
+- **Functions**: `sin(x)`, `cos(x)`, `tan(x)`, `abs(x)`, `sqrt(x)`, `pow(x, y)`, `min(x, y)`, `max(x, y)`, `clamp(x, lo, hi)`.
+- **Variables**:
 
-**Constant:** `pi`.
-
-**Registered functions:** `sin(x)`, `cos(x)`, `tan(x)`, `abs(x)`, `sqrt(x)`,
-`pow(x, y)`, `min(x, y)`, `max(x, y)`, `clamp(x, lo, hi)`. Use `pow(x, y)` for
-exponentiation.
-
-**Context variables** (read-only):
-
-| Variable | Aliases | Description |
+| Variable | Alias | Meaning |
 | :--- | :--- | :--- |
-| `time` | — | Absolute timeline position (seconds). |
-| `clip_time` | `clip.time` | Position relative to the clip start (seconds). |
-| `clip_duration` | `clip.duration` | Duration of the enclosing clip (seconds). |
+| `time` | — | Absolute timeline time (seconds). |
+| `clip_time` | `clip.time` | Clip-relative time (seconds). |
+| `clip_duration` | `clip.duration` | Enclosing clip duration (seconds). |
 | `comp_width` | `comp.width` | Canvas width (pixels). |
 | `comp_height` | `comp.height` | Canvas height (pixels). |
 
-Dotted aliases (`comp.width`, `clip.duration`, …) are accepted and normalised to
-their underscore forms. If an expression fails to compile or evaluate, the
-property falls back to its declared default.
+Parse/evaluation errors log a warning once per unique expression and fall back
+to the property's default.
 
 ---
 
@@ -480,118 +362,122 @@ property falls back to its declared default.
 
 ### 5.1 Registered Effects
 
-These ship with the engine and are referenced by `type` under a clip's
-`effects`. Defaults apply when a parameter is omitted.
+Ship in `library/effects/` with `EFFECTS_METADATA` defaults:
 
 | `type` | Parameters (default) | Description |
 | :--- | :--- | :--- |
-| `grayscale` | `enabled` (1.0) | Luminance conversion; `>0.5` is on. |
+| `bloom` | `bloomIntensity` (0.0), `bloomKnee` (0.5), `bloomRadius` (0.0), `bloomThreshold` (0.7), `highlightDrive` (1.0) | Soft-knee thresholded bloom. |
+| `blur` | `radius` (0.0) | Gaussian blur. |
 | `brightness` | `factor` (1.0) | Exposure multiplier. |
 | `contrast` | `factor` (1.0) | Contrast multiplier. |
-| `saturation` | `factor` (1.0) | Saturation multiplier. |
-| `hue_rotate` | `angle` (0.0) | Hue shift in degrees. |
-| `blur` | `radius` (0.0) | Gaussian blur radius. |
-| `glow` | `intensity` (0.0), `radius` (0.0), `threshold` (0.5) | Bloom from bright pixels above `threshold`. |
-| `bloom` | `bloomIntensity` (0.0), `bloomKnee` (0.5), `bloomRadius` (0.0), `bloomThreshold` (0.7), `highlightDrive` (1.0) | Soft-knee thresholded highlight bloom. |
 | `crt` | `barrelDistortion` (0.0), `brightness` (1.0), `cellSize` (3.0), `chromaticAberration` (0.0), `crtMode` (0.0), `flickerIntensity` (0.0), `maskIntensity` (0.0), `scanlineIntensity` (0.0), `signalArtifacts` (0.0), `vignetteIntensity` (0.0) | CRT phosphor mask, scanlines, and barrel distortion. |
-| `film_grain` | `amount` (0.0), `speed` (1.0), `size` (1.0) | Animated noise. |
+| `depth_blur` | `far_blur` (0.0), `focus_radius` (0.2), `focus_x` (0.5), `focus_y` (0.5), `near_blur` (0.0), `depth_map` (asset id) | Depth-of-field blur driven by optional `depth_map` image asset. |
 | `film_flicker` | `amount` (0.0), `speed` (1.0) | Brightness flicker. |
-| `depth_blur` | `focus_x` (0.5), `focus_y` (0.5), `focus_radius` (0.2), `near_blur` (0.0), `far_blur` (0.0), `depth_map` | Depth-of-field; `depth_map` is an optional asset id. |
-| `flow` | `amount` (0.0), `speed` (1.0), `decay` (0.95) | Feedback-buffer flow displacement. |
-| `lut` | `amount` (1.0), `lut` | 3D/1D `.cube` or HALD color look-up table grading (`lut` is a `lut` asset id). |
-
-Per-clip `effects` on `media`, `solid`, and `text` clips run in isolated clip
-space before the clip is blended onto the timeline. `effect` clips act as
-adjustment layers over the composited image accumulated from lower tracks.
+| `film_grain` | `amount` (0.0), `size` (1.0), `speed` (1.0) | Animated film grain. |
+| `flow` | `amount` (0.0), `decay` (0.95), `speed` (1.0) | Feedback-buffer flow displacement. |
+| `glow` | `intensity` (0.0), `radius` (0.0), `threshold` (0.5) | Thresholded glow. |
+| `grayscale` | `enabled` (1.0) | Luminance conversion (`> 0.5` enables). |
+| `hue_rotate` | `angle` (0.0) | Hue rotation in degrees. |
+| `lut` | `amount` (1.0), `lut` (asset id) | 1D/3D `.cube` or HALD color look-up table. |
+| `saturation` | `factor` (1.0) | Saturation multiplier. |
 
 ### 5.2 Built-in Transitions
 
-Referenced from a track's `transitions` by `type` (or `type: "custom_shader"`
-with a matching `shader` id).
+Ship in `library/transitions/`:
 
 | `type` | Parameters (default) | Description |
 | :--- | :--- | :--- |
-| `fade` | — | Linear opacity cross-fade. |
-| `wipe` | `direction` | Directional wipe. |
-| `flash_burn` | `flash_intensity` (0.8), `burn_intensity` (1.0) | Exposure flash plus an expanding film burn-in revealing the incoming clip. |
-| `focus_in` | `max_blur` (20.0) | Defocus-then-refocus with a breathing zoom. |
-| `slide_switch` | `direction` (0.0), `gap_size` (0.1), `flicker_intensity` (0.15), `z_padding` | 35 mm projector slide swap with motion blur, a black mount gap, a spring snap, and lamp flicker. `direction` `0.0` = horizontal, `1.0` = vertical. |
+| `fade` | — | Linear cross-fade. |
+| `flash_burn` | `burn_intensity` (1.0), `flash_intensity` (0.8) | Exposure flash with film burn-in. |
+| `focus_in` | `max_blur` (20.0) | Defocus/refocus with breathing zoom. |
+| `slide_switch` | `direction` (0.0), `flicker_intensity` (0.15), `gap_size` (0.1) | 35 mm slide projector swap (`direction`: `0.0` horizontal, `1.0` vertical). |
+| `wipe` | `direction` (0.0) | Directional wipe (`0.0` horizontal, `1.0` vertical). |
 
-### 5.3 Custom Shaders
+### 5.3 Additional Library Effects
 
-Additional WGSL effects ship in `library/effects/` without an `EFFECTS_METADATA`
-block (e.g. `chromatic_aberration`, `circuit_bent`, `directional_blur`,
-`displacement_map`, `dithering`, `edge_detect`, `fluted_glass`, `halftone`,
-`ink`, `magnify_lens`, `pixelation`, `posterize`, `slice`, `smear`,
-`threshold`, `voxel`). Reference them by file stem as an effect `type` (or as a
-`shader` asset), and pass parameters per the contract in §7. You may add your
-own via `--include`.
+Ship in `library/effects/` without metadata headers (omitted parameters default
+to `0.0`):
+
+| `type` | Reflected `f32` Parameters |
+| :--- | :--- |
+| `chromatic_aberration` | `angle`, `centerX`, `centerY`, `direction`, `intensity` |
+| `circuit_bent` | `colorMode`, `invert`, `lineAngle`, `linePitch`, `lineThickness`, `monoColorR/G/B`, `noiseAmount`, `noiseMode`, `presenceSoftness`, `presenceThreshold`, `scrollSpeed`, `signalBlackPoint`, `signalGamma`, `signalWhitePoint` |
+| `directional_blur` | `angle`, `strength` |
+| `displacement_map` | `scale`, `speed`, `strength` |
+| `dithering` | `algorithm`, `animate`, `chromaticSplit`, `colorMode`, `dotScale`, `highlightColorR/G/B`, `monoColorR/G/B`, `pixelSize`, `shadowColorR/G/B`, `speed`, `spread` |
+| `edge_detect` | `bgColorR/G/B`, `colorMode`, `invert`, `lineColorR/G/B`, `strength`, `threshold` |
+| `fluted_glass` | `amplitude`, `angle`, `frequency`, `irregularity`, `preset`, `warp` |
+| `halftone` | `angle`, `colorMode`, `dotSize` |
+| `ink` | `intensity`, `threshold` |
+| `magnify_lens` | `centerX`, `centerY`, `magnification`, `radius`, `refraction` |
+| `pixelation` | `aspectRatio`, `cellSize` |
+| `posterize` | `gamma`, `levels`, `mode` |
+| `slice` | `count`, `direction`, `offset` |
+| `smear` | `angle`, `strength` |
+| `threshold` | `invert`, `threshold` |
+| `voxel` | `aspectRatio`, `voxelSize` |
 
 ---
 
-## 6. Output & Verification
+## 6. Output & Debug Layout
 
 ### 6.1 Formats
 
-* **Still** (`.png`, `.jpg`, …) — the single frame at `t = 0`, written with
-  straight alpha.
-* **Video** (`.mp4`) — every frame piped to FFmpeg and encoded as H.264
-  (`yuv420p`) with AAC audio. Semi-transparent pixels are flattened onto black
-  before encoding. Rate control is tunable via the output's
-  [`encode` settings](#encode-settings); after the encode the engine logs the
-  file size and effective bitrate, and warns when the bitrate is anomalously
-  high for the resolution.
-
-Remote destinations (§3.2) render to a temporary file first, then upload.
+- **Still** (`.png`, `.jpg`, …): frame at `t = 0` written with straight alpha.
+- **Video** (`.mp4` / `mux://`): straight-alpha pixels are premultiplied onto
+  black and piped to FFmpeg (`yuv420p` H.264 + AAC). Remote destinations render
+  to a temporary file before upload.
 
 ### 6.2 Debug Run Layout
 
-With `--debug <dir>`, the engine creates a unique run folder
-`<specname>_render_NNNN/`:
+`--debug <dir>` creates `<specname>_render_NNNN/`:
 
-```
+```text
 <specname>_render_0001/
-├── logs.txt        # full execution trace (also echoed to stderr)
-├── review.json     # spot-check frame index → {timestamp, file, explanation}
+├── logs.txt        # execution log (mirrored to stderr)
+├── review.json     # [{ frame, timestamp, file, explanation }, ...]
 └── frames/
     ├── frame_0000.png
-    ├── frame_0030.png
-    └── …            # frames at clip boundaries, transitions, and effect spot-checks
+    └── ...         # spot-checks at clip boundaries, transitions, and effects
 ```
-
-`review.json` is an array of `{ "frame", "timestamp", "file", "explanation" }`
-objects, one per spot-checked frame.
 
 ---
 
-## 7. Custom-Shader Parameter Contract
+## 7. Custom-Shader Contract
 
-Custom shaders (and registered effects/transitions) receive their `params` map
-packed into a uniform buffer at `@group(0) @binding(3)` (effects) or
-`@group(0) @binding(4)` (transitions).
+Entry point: `@compute @workgroup_size(16, 16) fn main(...)`.
 
-Before handing a shader to the GPU, the engine parses and validates the WGSL
-source with `naga` and reflects the `CustomParams` uniform struct's exact field
-names, types, and byte offsets:
+### Bindings
 
-1. **Name-matched packing.** Parameters are matched **by field name** (not
-   alphabetical position), so `CustomParams` fields may be declared in any
-   order, and callers may omit any subset of parameters without misaligning
-   other fields. Omitted fields receive their `EFFECTS_METADATA` /
-   `TRANSITION_METADATA` default (if present) or `0.0`.
-2. **Supported field types.** `f32`, `i32`, `u32`, `vec2<f32>`, `vec3<f32>`,
-   and `vec4<f32>` (every field supports literals, keyframes, and expressions).
-   Fields starting with `_` or containing `padding` are treated as alignment
-   padding and zero-filled automatically.
-3. **Buffer size & alignment.** The buffer is zero-padded to a 16-byte multiple
-   (minimum 16 bytes, maximum 1024 bytes). Shaders with no custom uniform block
-   (such as `fade`) receive a 16-byte zero buffer.
-4. **Validation.** WGSL syntax/validation errors and unsupported uniform types
-   return a clean shader error before GPU pipeline creation.
+- **Effects**:
+  - `@group(0) @binding(0)`: `texture_2d<f32>` (input)
+  - `@group(0) @binding(1)`: `texture_storage_2d<rgba8unorm, write>` (output)
+  - `@group(0) @binding(2)`: `var<uniform>` `EngineParams { time: f32, clip_time: f32, progress: f32, width: u32, height: u32 }`
+  - `@group(0) @binding(3)`: `var<uniform>` custom params struct (optional)
+  - `@group(0) @binding(4)`: `texture_2d<f32>` (depth map; fallback 1×1 transparent)
+  - `@group(0) @binding(5)`: `texture_2d<f32>` (feedback in)
+  - `@group(0) @binding(6)`: `texture_storage_2d<rgba8unorm, write>` (feedback out)
+  - `@group(0) @binding(7)`: `texture_2d<f32>` (LUT strip atlas; fallback 1×1 transparent)
+- **Transitions**:
+  - `@group(0) @binding(0)`: `texture_2d<f32>` (`from` clip)
+  - `@group(0) @binding(1)`: `texture_2d<f32>` (`to` clip)
+  - `@group(0) @binding(2)`: `texture_storage_2d<rgba8unorm, write>` (output)
+  - `@group(0) @binding(3)`: `var<uniform>` `TransitionEngineParams { progress: f32, duration: f32, width: u32, height: u32 }`
+  - `@group(0) @binding(4)`: `var<uniform>` custom params struct (optional)
 
-Every custom shader also receives a standard `EngineParams` uniform at
-`@binding(2)`: `{ time, clip_time, progress, width, height }` (transitions add a
-second input texture and use `TransitionEngineParams` at `@binding(3)`).
+### Validation & Uniform Reflection
+
+Every shader is parsed and validated with `naga` before GPU pipeline creation;
+syntax/validation errors return a clean shader error rather than panicking.
+
+1. **Name-matched packing**: members of the custom uniform struct (`@binding(3)`
+   for effects, `@binding(4)` for transitions) are matched by name and written
+   at their `naga`-reflected byte offsets. Declaration order does not matter, and
+   omitted keys receive their metadata default or `0.0`.
+2. **Supported field types**: `f32`, `i32`, `u32`, `vec2<f32>`, `vec3<f32>`,
+   `vec4<f32>` (each supports literals, keyframes, and expressions). Fields
+   starting with `_` or containing `padding` are zero-filled automatically.
+3. **Buffer size**: 16-byte-aligned, minimum 16 bytes, maximum 1024 bytes.
 
 ---
 
@@ -600,12 +486,15 @@ second input texture and use `TransitionEngineParams` at `@binding(3)`).
 ```json
 {
   "version": "1.0",
-  "output": "outputs/voyage.mp4",
+  "output": {
+    "path": "outputs/voyage.mp4",
+    "encode": { "crf": 24, "max_bitrate": "12M" }
+  },
   "composition": { "width": 1920, "height": 1080, "fps": 30, "duration": 15.0 },
   "assets": {
-    "ocean_video":    { "type": "video", "path": "assets/ocean.mp4" },
+    "ocean_bg":       { "type": "image", "path": "assets/ocean.jpg" },
     "watermark_logo": { "type": "image", "path": "assets/logo.png" },
-    "title_font":     { "type": "font", "path": "library/fonts/Inter-VF.ttf" }
+    "title_font":     { "type": "font",  "path": "fonts/Inter-VF.ttf" }
   },
   "presets": [
     {
@@ -625,10 +514,10 @@ second input texture and use `TransitionEngineParams` at `@binding(3)`).
         {
           "id": "bg",
           "type": "media",
-          "asset": "ocean_video",
+          "asset": "ocean_bg",
           "duration": 15.0,
           "scale_mode": "fill",
-          "effects": [ { "type": "Dreamy Glow", "preset": "Dreamy Glow" } ]
+          "effects": [ { "type": "preset", "preset": "Dreamy Glow" } ]
         }
       ]
     },

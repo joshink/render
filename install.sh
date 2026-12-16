@@ -3,10 +3,10 @@
 # install.sh — build and install the Render engine (render).
 #
 # Layout:
-#   $PREFIX/lib/render/render   the release binary
-#   $PREFIX/lib/render/library/     shaders, fonts, LUTs (resolved
-#                                       executable-relative at runtime)
-#   $PREFIX/bin/render              symlink to the binary
+#   $PREFIX/lib/render/render    the release binary
+#   $PREFIX/lib/render/library/  shaders, fonts, LUTs (resolved
+#                                executable-relative at runtime)
+#   $PREFIX/bin/render           symlink to the binary
 #
 # Usage:
 #   ./install.sh [--prefix DIR] [--uninstall]
@@ -50,7 +50,7 @@ fi
 # ── Prerequisites ─────────────────────────────────────────────────────────────
 
 command -v cargo >/dev/null 2>&1 || {
-    echo "error: cargo not found — install Rust ≥ 1.75 from https://rustup.rs" >&2
+    echo "error: cargo not found — install Rust ≥ 1.87 from https://rustup.rs" >&2
     exit 1
 }
 

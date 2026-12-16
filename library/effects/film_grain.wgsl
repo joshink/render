@@ -21,9 +21,6 @@ struct EngineParams {
 }
 @group(0) @binding(2) var<uniform> engine: EngineParams;
 
-// NOTE: pack_effect_params sorts params alphabetically by name, so these fields
-// MUST stay in alphabetical order (amount, size, speed) to match the uniform
-// the engine packs — not the EFFECTS_METADATA declaration order.
 struct CustomParams {
     amount: f32,
     size: f32,
