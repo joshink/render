@@ -22,7 +22,7 @@ an H.264/AAC MP4 using WebGPU (`wgpu`) compute shaders.
 
 ### Prerequisites
 
-- Rust toolchain (`rustc` / `cargo`, ≥ 1.87)
+- Rust toolchain (`rustc` / `cargo`, ≥ 1.88)
 - GPU backend: Metal (macOS), Vulkan (Linux/Windows), or DX12 (Windows)
 - `ffmpeg` on `PATH` (only required for `.mp4` output)
 

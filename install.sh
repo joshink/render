@@ -50,7 +50,7 @@ fi
 # ── Prerequisites ─────────────────────────────────────────────────────────────
 
 command -v cargo >/dev/null 2>&1 || {
-    echo "error: cargo not found — install Rust ≥ 1.87 from https://rustup.rs" >&2
+    echo "error: cargo not found — install Rust ≥ 1.88 from https://rustup.rs" >&2
     exit 1
 }
 

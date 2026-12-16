@@ -1351,7 +1351,7 @@ fn report_encode_stats(path: &str, spec: &RenderSpec) {
 /// of fading toward black. Premultiplying here makes the dropped-alpha result
 /// identical to compositing the frame over a black background.
 fn premultiply_alpha_on_black(pixels: &mut [u8]) {
-    for chunk in pixels.chunks_exact_mut(4) {
+    for chunk in pixels.as_chunks_mut::<4>().0 {
         let a = chunk[3] as u32;
         chunk[0] = ((chunk[0] as u32 * a + 127) / 255) as u8;
         chunk[1] = ((chunk[1] as u32 * a + 127) / 255) as u8;
