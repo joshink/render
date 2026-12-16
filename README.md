@@ -315,14 +315,15 @@ output "s3://my-bucket/renders/out.mp4" {
 ### CLI overrides & debug
 
 Override spec fields from the command line (`--width`, `--height`, `--fps`,
-`--duration`, `-o`, `--set key=value`), inspect transpiled specs with
-`--emit-json`, or capture `logs.txt`, `review.json`, and spot-check PNGs with
-`--debug <dir>`.
+`--duration`, `-o`, `--set key=value`), preview any frame with `--at` and
+`--watch`, inspect shaders with `render shaders`, or capture `logs.txt`,
+`review.json`, and spot-check PNGs with `--debug <dir>`.
 
 ```bash
 render timeline.kdl --width 1280 --height 720 --fps 60 -o out/720p.mp4
+render timeline.kdl --at 5.0 -o frame.png --watch
 render timeline.kdl --set composition.duration=10.0 --debug ./debug
-render timeline.kdl --emit-json
+render shaders --json
 ```
 
 [SPEC.md §2](./SPEC.md#2-command-line-interface) · [SPEC.md §6.2](./SPEC.md#62-debug-run-layout)

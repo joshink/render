@@ -29,6 +29,7 @@ assets ───────────────┘
 ```bash
 render [OPTIONS] <SPEC_PATH>
 render serve [OPTIONS]
+render shaders [--json] [-I PATH]...
 ```
 
 ### 2.2 Options
@@ -46,6 +47,8 @@ One-shot mode (requires `<SPEC_PATH>` or `-i/--input`):
 | `--duration` | float | — | Overrides `composition.duration`. |
 | `--set` | `key=value` | — | Overrides an arbitrary dotted JSON path. Repeatable. |
 | `--emit-json` | flag | false | Prints resolved spec JSON to `stdout` and exits without rendering. |
+| `--at` | float | `0.0` | Timestamp in seconds for still-image outputs. |
+| `--watch` | flag | false | Watches the spec and referenced local files, re-rendering on save. |
 | `--debug` | dir | — | Writes a numbered debug run folder under `dir` (§6.2). |
 | `-I`, `--include` | path | — | Extra directory or `.wgsl` file for custom shaders. Repeatable. Global. |
 | `--aws-key`, `--aws-secret` | string | — | S3 credential overrides. Global. |
@@ -127,8 +130,9 @@ Schemes and credential lookup order (spec `credentials` → CLI flags → env va
 | `mux://...` | Mux Direct Upload API. `key` = token ID, `secret` = token secret; env: `MUX_TOKEN_ID`, `MUX_TOKEN_SECRET`. Always encodes video; returns Mux asset ID (or `upload:<id>` if still pending) on `stdout` / job `output`. |
 
 Format is chosen from `path` (ignoring query strings): `.mp4` or `mux://`
-renders video; any other extension (`.png`, `.jpg`, …) renders the still frame
-at `t = 0`.
+renders video (with `-movflags +faststart` for progressive streaming); any other
+extension (`.png`, `.jpg`, …) renders a single still frame at `--at` (default
+`t = 0`).
 
 #### Encode Settings
 

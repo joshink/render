@@ -216,6 +216,14 @@ struct Opts {
     /// and exit without rendering. Useful for inspecting what a `.kdl` compiles to.
     #[arg(long = "emit-json")]
     emit_json: bool,
+
+    /// Render still-image outputs at this timeline timestamp (in seconds) instead of 0.0
+    #[arg(long = "at")]
+    at: Option<f32>,
+
+    /// Watch the spec and referenced local shaders/assets and re-render on save
+    #[arg(long = "watch")]
+    watch: bool,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -240,6 +248,14 @@ enum Command {
         /// Maximum number of queued jobs before new submissions get 503
         #[arg(long, default_value_t = 64)]
         queue_capacity: usize,
+    },
+
+    /// List built-in (and -I/--include) effects and transitions with their
+    /// naga-reflected parameter names, WGSL types, and defaults.
+    Shaders {
+        /// Emit machine-readable JSON instead of a human-readable table
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -295,6 +311,13 @@ fn main() {
     let max_level = LOGGER.filter().max_level();
     let _ = log::set_logger(&LOGGER).map(|()| log::set_max_level(max_level));
 
+    if let Some(at) = opts.at {
+        if !at.is_finite() || at < 0.0 {
+            eprintln!("Error: --at must be a finite non-negative timestamp, got: {at}");
+            std::process::exit(1);
+        }
+    }
+
     let render_options = RenderOptions {
         include_paths: opts.include_paths.clone(),
         aws_key: opts.aws_key.clone(),
@@ -304,63 +327,105 @@ fn main() {
         mux_token_id: opts.mux_token_id.clone(),
         mux_token_secret: opts.mux_token_secret.clone(),
         debug_run_dir: None,
+        still_time: opts.at.unwrap_or(0.0),
     };
 
-    if let Some(Command::Serve {
-        host,
-        port,
-        concurrency,
-        queue_capacity,
-    }) = opts.command
-    {
-        if let Err(e) = serve(ServeOptions {
+    match opts.command {
+        Some(Command::Serve {
             host,
             port,
             concurrency,
             queue_capacity,
-            render: render_options,
-        }) {
-            error!("{}", e);
+        }) => {
+            if let Err(e) = serve(ServeOptions {
+                host,
+                port,
+                concurrency,
+                queue_capacity,
+                render: render_options,
+            }) {
+                error!("{}", e);
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some(Command::Shaders { json }) => {
+            run_list_shaders(&render_options.include_paths, json);
+            return;
+        }
+        None => {}
+    }
+
+    run_cli(opts, render_options);
+}
+
+fn run_list_shaders(include_paths: &[std::path::PathBuf], as_json: bool) {
+    let entries = match pipeline::list_shaders(include_paths) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("Error listing shaders: {}", e);
             std::process::exit(1);
+        }
+    };
+
+    if as_json {
+        match serde_json::to_string_pretty(&entries) {
+            Ok(out) => println!("{}", out),
+            Err(e) => {
+                eprintln!("Failed to serialize shader catalog: {}", e);
+                std::process::exit(1);
+            }
         }
         return;
     }
 
-    run_once(opts, render_options);
+    for kind in ["effect", "transition"] {
+        let label = if kind == "effect" {
+            "Effects"
+        } else {
+            "Transitions"
+        };
+        let group: Vec<_> = entries.iter().filter(|e| e.kind == kind).collect();
+        println!("{} ({}):", label, group.len());
+        for entry in group {
+            let params_str = if entry.params.is_empty() {
+                "-".to_string()
+            } else {
+                entry
+                    .params
+                    .iter()
+                    .map(|p| match p.default {
+                        Some(d) => format!("{}: {} = {}", p.name, p.wgsl_type, d),
+                        None => format!("{}: {}", p.name, p.wgsl_type),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            println!("  {:<22} {}", entry.id, params_str);
+        }
+        println!();
+    }
 }
 
-/// One-shot CLI render (the original behavior): load the spec, render, and
-/// exit non-zero on failure.
-fn run_once(opts: Opts, mut render_options: RenderOptions) {
-    let start_time = Instant::now();
-
-    let spec_path = opts.input.or(opts.positional_input).unwrap_or_else(|| {
-        eprintln!(
-            "Error: Missing input spec file path. Use -i/--input or pass as a positional argument."
-        );
-        std::process::exit(1);
-    });
-
-    // ── Overrides ────────────────────────────────────────────────────────
-    // Collected (and validated) before any debug run directory is created so
-    // an invalid --set doesn't leave an empty numbered run dir behind.
+/// Collects CLI override flags into `(dotted_path, value)` pairs.
+fn collect_overrides(opts: &Opts) -> Vec<(String, String)> {
     let mut overrides = Vec::new();
-    if let Some(val) = opts.output {
-        overrides.push(("output".to_string(), val));
+    if let Some(ref val) = opts.output {
+        overrides.push(("output".to_string(), val.clone()));
     }
-    if let Some(val) = opts.width {
-        overrides.push(("composition.width".to_string(), val));
+    if let Some(ref val) = opts.width {
+        overrides.push(("composition.width".to_string(), val.clone()));
     }
-    if let Some(val) = opts.height {
-        overrides.push(("composition.height".to_string(), val));
+    if let Some(ref val) = opts.height {
+        overrides.push(("composition.height".to_string(), val.clone()));
     }
-    if let Some(val) = opts.fps {
-        overrides.push(("composition.fps".to_string(), val));
+    if let Some(ref val) = opts.fps {
+        overrides.push(("composition.fps".to_string(), val.clone()));
     }
-    if let Some(val) = opts.duration {
-        overrides.push(("composition.duration".to_string(), val));
+    if let Some(ref val) = opts.duration {
+        overrides.push(("composition.duration".to_string(), val.clone()));
     }
-    for kv in opts.set {
+    for kv in &opts.set {
         if let Some(pos) = kv.find('=') {
             overrides.push((kv[..pos].to_string(), kv[pos + 1..].to_string()));
         } else {
@@ -371,68 +436,63 @@ fn run_once(opts: Opts, mut render_options: RenderOptions) {
             std::process::exit(1);
         }
     }
+    overrides
+}
 
-    // ── Debug setup ──────────────────────────────────────────────────────
-    let run_dir_path = opts
-        .debug
-        .as_ref()
-        .map(|d| resolve_debug_run_dir(d, &spec_path));
+/// Runs one render pass, returning the list of local file paths to watch in
+/// `--watch` mode.
+fn execute_render_pass(
+    spec_path: &std::path::Path,
+    overrides: &[(String, String)],
+    debug_dir: Option<&std::path::Path>,
+    emit_json: bool,
+    base_options: &RenderOptions,
+) -> std::result::Result<Vec<std::path::PathBuf>, String> {
+    let start_time = Instant::now();
+    let mut render_options = base_options.clone();
+
+    let run_dir_path = debug_dir.map(|d| resolve_debug_run_dir(d, spec_path));
     if let Some(ref run_dir) = run_dir_path {
-        if let Err(e) = setup_logging(run_dir) {
-            eprintln!("Error setting up debug directory {:?}: {}", run_dir, e);
-            std::process::exit(1);
-        }
+        setup_logging(run_dir)
+            .map_err(|e| format!("Error setting up debug directory {:?}: {}", run_dir, e))?;
     }
     render_options.debug_run_dir = run_dir_path;
 
-    // ── Spec loading ─────────────────────────────────────────────────────
-    // Accepts both `.json` specs and the readable `.kdl` front-end; a `.kdl`
-    // file is transpiled to the same spec JSON before anything downstream runs.
     let spec_start = Instant::now();
-    let mut spec_value = pipeline::load_spec_file(&spec_path).unwrap_or_else(|e| {
-        eprintln!("{}", e);
-        std::process::exit(1);
-    });
+    let mut spec_value = pipeline::load_spec_file(spec_path).map_err(|e| e.to_string())?;
 
-    for (path, val) in &overrides {
-        // An `output` override should replace only the destination: when the
-        // spec uses the object form, retargeting `output.path` keeps its
-        // `credentials` and `encode` settings intact instead of silently
-        // dropping them with the rest of the object.
+    for (path, val) in overrides {
         let path = if path == "output" && spec_value.get("output").is_some_and(|o| o.is_object()) {
             "output.path"
         } else {
             path.as_str()
         };
-        if let Err(e) = pipeline::apply_override(&mut spec_value, path, val) {
-            eprintln!("Error applying override ({} = {}): {}", path, val, e);
-            std::process::exit(1);
-        }
+        pipeline::apply_override(&mut spec_value, path, val)
+            .map_err(|e| format!("Error applying override ({} = {}): {}", path, val, e))?;
     }
 
-    if opts.emit_json {
+    if emit_json {
         sort_value_keyframes(&mut spec_value);
-        match serde_json::to_string_pretty(&spec_value) {
-            Ok(json) => println!("{}", json),
-            Err(e) => {
-                eprintln!("Failed to serialize spec: {}", e);
-                std::process::exit(1);
-            }
-        }
-        return;
+        let json = serde_json::to_string_pretty(&spec_value)
+            .map_err(|e| format!("Failed to serialize spec: {}", e))?;
+        println!("{}", json);
+        teardown_file_logging();
+        return Ok(vec![spec_path.to_path_buf()]);
     }
 
-    let spec = pipeline::finalize_spec(spec_value).unwrap_or_else(|e| {
-        eprintln!("{}", e);
-        std::process::exit(1);
-    });
+    let spec = pipeline::finalize_spec(spec_value).map_err(|e| e.to_string())?;
     let spec_load_dur = spec_start.elapsed();
 
-    // Mux is the one destination whose handle (the asset id) is only known
-    // after upload; the CLI contract is to print it to stdout.
-    let dest_is_mux = spec.output.is_mux();
+    let mut watch_paths = vec![spec_path.to_path_buf()];
+    for asset in spec.assets.values() {
+        let p = asset.path();
+        if !p.starts_with("http://") && !p.starts_with("https://") {
+            watch_paths.push(pipeline::resolve_asset_path(p));
+        }
+    }
+    watch_paths.extend(render_options.include_paths.iter().cloned());
 
-    // ── Render ───────────────────────────────────────────────────────────
+    let dest_is_mux = spec.output.is_mux();
     let result = pipeline::render(spec, &render_options, &|_| {});
 
     match result {
@@ -445,11 +505,110 @@ fn run_once(opts: Opts, mut render_options: RenderOptions) {
             timings.spec_load = Some(spec_load_dur);
             pipeline::print_performance_profile(&timings);
             teardown_file_logging();
+            Ok(watch_paths)
         }
         Err(e) => {
-            error!("Render failed after {:?}: {}", start_time.elapsed(), e);
             teardown_file_logging();
+            Err(format!(
+                "Render failed after {:?}: {}",
+                start_time.elapsed(),
+                e
+            ))
+        }
+    }
+}
+
+fn snapshot_mtimes(
+    paths: &[std::path::PathBuf],
+) -> Vec<(std::path::PathBuf, Option<std::time::SystemTime>)> {
+    let mut expanded = Vec::new();
+    for p in paths {
+        if p.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(p) {
+                for entry in entries.flatten() {
+                    expanded.push(entry.path());
+                }
+            }
+        } else {
+            expanded.push(p.clone());
+        }
+    }
+    expanded.sort();
+    expanded.dedup();
+    expanded
+        .into_iter()
+        .map(|p| {
+            let mtime = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+            (p, mtime)
+        })
+        .collect()
+}
+
+/// One-shot or `--watch` CLI render.
+fn run_cli(opts: Opts, render_options: RenderOptions) {
+    let spec_path = opts
+        .input
+        .clone()
+        .or_else(|| opts.positional_input.clone())
+        .unwrap_or_else(|| {
+            eprintln!(
+                "Error: Missing input spec file path. Use -i/--input or pass as a positional argument."
+            );
             std::process::exit(1);
+        });
+
+    let overrides = collect_overrides(&opts);
+
+    if !opts.watch {
+        if let Err(e) = execute_render_pass(
+            &spec_path,
+            &overrides,
+            opts.debug.as_deref(),
+            opts.emit_json,
+            &render_options,
+        ) {
+            error!("{}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let mut watch_paths = match execute_render_pass(
+        &spec_path,
+        &overrides,
+        opts.debug.as_deref(),
+        opts.emit_json,
+        &render_options,
+    ) {
+        Ok(paths) => paths,
+        Err(e) => {
+            error!("{}", e);
+            vec![spec_path.clone()]
+        }
+    };
+
+    let mut last_snapshot = snapshot_mtimes(&watch_paths);
+    eprintln!(
+        "[INFO] Watching {} path(s) for changes (Ctrl-C to stop)...",
+        last_snapshot.len()
+    );
+
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let current = snapshot_mtimes(&watch_paths);
+        if current != last_snapshot {
+            eprintln!("[INFO] Change detected, re-rendering...");
+            match execute_render_pass(
+                &spec_path,
+                &overrides,
+                opts.debug.as_deref(),
+                opts.emit_json,
+                &render_options,
+            ) {
+                Ok(paths) => watch_paths = paths,
+                Err(e) => error!("{}", e),
+            }
+            last_snapshot = snapshot_mtimes(&watch_paths);
         }
     }
 }

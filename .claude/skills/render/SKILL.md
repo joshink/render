@@ -70,9 +70,11 @@ pow min max clamp`.
 
 ## Iterating
 
-- **Still-frame preview**: any non-`.mp4` output renders `t = 0` only. Use
-  `--set`, `--fps`, `--duration`, and `-o` to test variations without editing
-  the spec.
+- **Still-frame preview**: any non-`.mp4` output renders a single frame at `--at`
+  (default `t = 0`). Combine `--at <sec> -o frame.png --watch` for fast live
+  iteration without encoding the whole MP4.
+- **Discover shaders**: `render shaders` (or `render shaders --json`) lists all
+  built-in and `-I` shaders with their reflected parameter names and defaults.
 - **`--debug ./debug`** writes `logs.txt`, `review.json`, and spot-check PNGs
   at clip boundaries, transitions, and effect events.
 - **KDL debugging**: KDL is one-way; run `--emit-json` to verify what a `.kdl`

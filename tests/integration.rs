@@ -1262,3 +1262,81 @@ fn test_video_asset_decoding_trim_start_and_transition() {
 
     let _ = std::fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn test_still_time_renders_arbitrary_timestamp() {
+    let out_dir = std::env::temp_dir().join(format!("render_still_at_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let png_early = out_dir.join("early.png");
+    let png_late = out_dir.join("late.png");
+
+    let make_spec = |path: &std::path::Path| {
+        render::pipeline::finalize_spec(serde_json::json!({
+            "version": "1.0",
+            "output": path.to_string_lossy(),
+            "composition": { "width": 32, "height": 32, "fps": 30, "duration": 2.0 },
+            "assets": {},
+            "tracks": [{
+                "id": "main",
+                "clips": [
+                    {
+                        "id": "first",
+                        "type": "solid",
+                        "duration": 1.0,
+                        "solid_params": { "color": [1.0, 0.0, 0.0, 1.0] }
+                    },
+                    {
+                        "id": "second",
+                        "type": "solid",
+                        "duration": 1.0,
+                        "solid_params": { "color": [0.0, 1.0, 0.0, 1.0] }
+                    }
+                ]
+            }]
+        }))
+        .unwrap()
+    };
+
+    render::pipeline::render(
+        make_spec(&png_early),
+        &render::pipeline::RenderOptions {
+            still_time: 0.25,
+            ..Default::default()
+        },
+        &|_| {},
+    )
+    .unwrap();
+    render::pipeline::render(
+        make_spec(&png_late),
+        &render::pipeline::RenderOptions {
+            still_time: 1.5,
+            ..Default::default()
+        },
+        &|_| {},
+    )
+    .unwrap();
+
+    let px_early = image::open(&png_early)
+        .unwrap()
+        .to_rgba8()
+        .get_pixel(16, 16)
+        .0;
+    let px_late = image::open(&png_late)
+        .unwrap()
+        .to_rgba8()
+        .get_pixel(16, 16)
+        .0;
+    assert!(
+        px_early[0] > 230 && px_early[1] < 20,
+        "expected red at t=0.25, got {:?}",
+        px_early
+    );
+    assert!(
+        px_late[1] > 230 && px_late[0] < 20,
+        "expected green at t=1.5, got {:?}",
+        px_late
+    );
+
+    let _ = std::fs::remove_dir_all(&out_dir);
+}

@@ -47,6 +47,144 @@ pub struct RenderOptions {
     /// When set, debug spot-check frames and review.json are written here.
     /// The directory (and a `frames/` subdir) must already exist.
     pub debug_run_dir: Option<std::path::PathBuf>,
+    /// Timestamp (in seconds) rendered for still-image outputs. Defaults to `0.0`.
+    pub still_time: f32,
+}
+
+/// Reflected parameter entry returned by [`list_shaders`].
+#[derive(Debug, Clone, Serialize)]
+pub struct ShaderParamInfo {
+    pub name: String,
+    pub wgsl_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<f32>,
+}
+
+/// Discoverable shader entry returned by [`list_shaders`].
+#[derive(Debug, Clone, Serialize)]
+pub struct ShaderCatalogEntry {
+    pub id: String,
+    pub kind: &'static str,
+    pub path: String,
+    pub has_metadata: bool,
+    pub params: Vec<ShaderParamInfo>,
+}
+
+/// Scans `library/effects/`, `library/transitions/`, and any extra
+/// `include_paths`, reflecting each shader's parameters via `naga` plus any
+/// embedded `EFFECTS_METADATA` / `TRANSITION_METADATA` defaults.
+pub fn list_shaders(include_paths: &[PathBuf]) -> Result<Vec<ShaderCatalogEntry>> {
+    let lib_path = get_library_path();
+    let mut files: Vec<(PathBuf, Option<bool>)> = Vec::new();
+
+    let mut effect_files = Vec::new();
+    collect_wgsl_files(&lib_path.join("effects"), &mut effect_files);
+    files.extend(effect_files.into_iter().map(|p| (p, Some(false))));
+
+    let mut transition_files = Vec::new();
+    collect_wgsl_files(&lib_path.join("transitions"), &mut transition_files);
+    files.extend(transition_files.into_iter().map(|p| (p, Some(true))));
+
+    let mut extra_files = Vec::new();
+    for dir in include_paths {
+        collect_wgsl_files(dir, &mut extra_files);
+    }
+    files.extend(extra_files.into_iter().map(|p| (p, None)));
+
+    let mut by_key: HashMap<(String, &'static str), ShaderCatalogEntry> = HashMap::new();
+
+    for (path, forced_is_tr) in files {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let src = std::fs::read_to_string(&path)
+            .map_err(|e| RenderError::io(format!("Failed to read shader {:?}", path), e))?;
+
+        let effect_meta =
+            extract_metadata(&src).and_then(|s| serde_json::from_str::<EffectMetadata>(&s).ok());
+        let transition_meta = extract_transition_metadata(&src)
+            .and_then(|s| serde_json::from_str::<TransitionMetadata>(&s).ok());
+
+        let is_tr = forced_is_tr.unwrap_or_else(|| {
+            transition_meta.is_some()
+                || path.components().any(|c| c.as_os_str() == "transitions")
+                || src.contains("TransitionEngineParams")
+                || src.contains("tex_to")
+        });
+
+        let id = transition_meta
+            .as_ref()
+            .map(|m| m.transition_type.clone())
+            .or_else(|| effect_meta.as_ref().map(|m| m.effect_type.clone()))
+            .unwrap_or(stem);
+
+        let params_meta = transition_meta
+            .as_ref()
+            .map(|m| m.params.as_slice())
+            .or_else(|| effect_meta.as_ref().map(|m| m.params.as_slice()));
+
+        let module = parse_and_validate_wgsl(&id, &src)?;
+        let binding = if is_tr { 4 } else { 3 };
+        let layout = reflect_custom_params_layout(
+            &id,
+            &module,
+            binding,
+            CUSTOM_PARAMS_BUFFER_SIZE as usize,
+        )?;
+
+        let mut params = Vec::new();
+        if let Some(layout) = layout {
+            for field in layout.fields {
+                let meta = params_meta.and_then(|list| {
+                    list.iter()
+                        .find(|m| m.target_name() == field.name || m.name == field.name)
+                });
+                let (name, wgsl_type, default) = if let Some(m) = meta {
+                    let ty = if m.param_type == "lut" || m.param_type == "depth_map" {
+                        format!("asset({})", m.param_type)
+                    } else {
+                        uniform_kind_name(field.kind).to_string()
+                    };
+                    (m.name.clone(), ty, Some(m.default))
+                } else {
+                    (field.name, uniform_kind_name(field.kind).to_string(), None)
+                };
+                params.push(ShaderParamInfo {
+                    name,
+                    wgsl_type,
+                    default,
+                });
+            }
+        }
+
+        let kind = if is_tr { "transition" } else { "effect" };
+        let entry = ShaderCatalogEntry {
+            id: id.clone(),
+            kind,
+            path: path.to_string_lossy().into_owned(),
+            has_metadata: params_meta.is_some(),
+            params,
+        };
+        by_key.insert((id, kind), entry);
+    }
+
+    let mut entries: Vec<ShaderCatalogEntry> = by_key.into_values().collect();
+    entries.sort_by(|a, b| a.kind.cmp(b.kind).then_with(|| a.id.cmp(&b.id)));
+    Ok(entries)
+}
+
+fn uniform_kind_name(kind: crate::shader_layout::UniformFieldKind) -> &'static str {
+    use crate::shader_layout::UniformFieldKind;
+    match kind {
+        UniformFieldKind::F32 => "f32",
+        UniformFieldKind::I32 => "i32",
+        UniformFieldKind::U32 => "u32",
+        UniformFieldKind::Vec2F32 => "vec2<f32>",
+        UniformFieldKind::Vec3F32 => "vec3<f32>",
+        UniformFieldKind::Vec4F32 => "vec4<f32>",
+    }
 }
 
 /// Coarse pipeline stage notifications, emitted in order. `Rendering` fires
@@ -1311,6 +1449,10 @@ fn push_video_codec_args(ffmpeg_args: &mut Vec<String>, spec: &RenderSpec) {
     // QuickTime, and most hardware decoders refuse to play.
     ffmpeg_args.push("-pix_fmt".to_string());
     ffmpeg_args.push("yuv420p".to_string());
+    // Move the moov atom to the front so MP4s stream immediately in web and
+    // mobile players without waiting for a full download.
+    ffmpeg_args.push("-movflags".to_string());
+    ffmpeg_args.push("+faststart".to_string());
 
     let Some(encode) = spec.output.encode() else {
         return;
@@ -1597,13 +1739,18 @@ fn run_render_loop(
         *save_dur += finish_save_start.elapsed();
         report_encode_stats(&render_output_path, spec);
     } else {
-        info!("Rendering single image...");
+        let still_time = if opts.still_time.is_finite() && opts.still_time >= 0.0 {
+            opts.still_time
+        } else {
+            0.0
+        };
+        info!("Rendering single image at t={:.3}s...", still_time);
         progress(Progress::Rendering {
             frame: 0,
             total_frames: 1,
         });
         let frame_render_start = Instant::now();
-        let unpadded_pixels = render_frame(0.0)?;
+        let unpadded_pixels = render_frame(still_time)?;
         *render_dur += frame_render_start.elapsed();
 
         if let Some(ref run_dir) = opts.debug_run_dir {
@@ -1981,6 +2128,33 @@ mod tests {
         assert_eq!(value_after("-preset"), Some("slow"));
         assert_eq!(value_after("-maxrate"), Some("12000000"));
         assert_eq!(value_after("-bufsize"), Some("24000000"));
+        assert_eq!(value_after("-movflags"), Some("+faststart"));
+    }
+
+    #[test]
+    fn list_shaders_discovers_all_library_effects_and_transitions() {
+        let entries = list_shaders(&[]).expect("list_shaders should succeed");
+        let effects: Vec<_> = entries.iter().filter(|e| e.kind == "effect").collect();
+        let transitions: Vec<_> = entries.iter().filter(|e| e.kind == "transition").collect();
+        assert_eq!(effects.len(), 30);
+        assert_eq!(transitions.len(), 5);
+
+        let lut = effects.iter().find(|e| e.id == "lut").unwrap();
+        assert!(lut.has_metadata);
+        assert!(lut
+            .params
+            .iter()
+            .any(|p| p.name == "lut" && p.wgsl_type == "asset(lut)"));
+
+        let ca = effects
+            .iter()
+            .find(|e| e.id == "chromatic_aberration")
+            .unwrap();
+        assert!(!ca.has_metadata);
+        assert!(ca
+            .params
+            .iter()
+            .any(|p| p.name == "intensity" && p.wgsl_type == "f32"));
     }
 
     #[test]
