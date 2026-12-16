@@ -27,6 +27,8 @@ pub enum RenderError {
     Upload(String),
     /// HTTP server bind/runtime failure.
     Server(String),
+    /// Render aborted cleanly via a cooperative cancellation flag.
+    Cancelled,
     /// Filesystem or other I/O error with surrounding context.
     Io {
         context: String,
@@ -55,6 +57,7 @@ impl fmt::Display for RenderError {
             | RenderError::Encode(msg)
             | RenderError::Upload(msg)
             | RenderError::Server(msg) => f.write_str(msg),
+            RenderError::Cancelled => f.write_str("Render cancelled"),
             RenderError::Io { context, source } => write!(f, "{context}: {source}"),
         }
     }

@@ -248,6 +248,14 @@ enum Command {
         /// Maximum number of queued jobs before new submissions get 503
         #[arg(long, default_value_t = 64)]
         queue_capacity: usize,
+
+        /// Require `Authorization: Bearer <key>` on `/render*` routes (env: RENDER_API_KEY)
+        #[arg(long)]
+        api_key: Option<String>,
+
+        /// Allow private/loopback/link-local IP URLs in remote assets, uploads, and webhooks
+        #[arg(long)]
+        allow_private_urls: bool,
     },
 
     /// List built-in (and -I/--include) effects and transitions with their
@@ -328,6 +336,8 @@ fn main() {
         mux_token_secret: opts.mux_token_secret.clone(),
         debug_run_dir: None,
         still_time: opts.at.unwrap_or(0.0),
+        block_private_urls: false,
+        cancel: None,
     };
 
     match opts.command {
@@ -336,12 +346,21 @@ fn main() {
             port,
             concurrency,
             queue_capacity,
+            api_key,
+            allow_private_urls,
         }) => {
+            let api_key = api_key.or_else(|| {
+                std::env::var("RENDER_API_KEY")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            });
             if let Err(e) = serve(ServeOptions {
                 host,
                 port,
                 concurrency,
                 queue_capacity,
+                api_key,
+                allow_private_urls,
                 render: render_options,
             }) {
                 error!("{}", e);

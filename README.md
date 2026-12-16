@@ -339,20 +339,21 @@ render shaders --json
 fixed pool of GPU render worker threads.
 
 ```bash
-render serve --host 127.0.0.1 --port 8080 --concurrency 1 --queue-capacity 64
+render serve --host 127.0.0.1 --port 8080 --concurrency 1 --queue-capacity 64 --api-key "$RENDER_API_KEY"
 ```
 
 | Endpoint | Description |
 | :--- | :--- |
-| `POST /render` | Submit a spec (JSON, or KDL with `Content-Type` containing `kdl`). Returns `202` with `Location` header and `{id, status, status_url, events_url}`, or `503` (`Retry-After: 5`) when the queue is full. |
+| `POST /render` | Submit a spec (JSON, or KDL with `Content-Type` containing `kdl`). Optional completion callback via `X-Webhook-Url` header or `?webhook_url=...`. Returns `202` with `Location` header and `{id, status, status_url, events_url}`, or `503` (`Retry-After: 5`) when the queue is full. |
 | `GET /render/{id}` | Current job status snapshot (`{id, status, progress?, output?, error?}`). |
+| `DELETE /render/{id}` | Cancel a job (`200` with `cancelled` snapshot if still queued, `202` if running, `409` if already finished). |
 | `GET /render/{id}/events` | SSE stream (`event: status`) using the same JSON shape; closes after a terminal state or on shutdown. |
-| `GET /healthz` | Liveness probe (`{"status":"ok"}`). |
+| `GET /healthz` | Liveness probe (`{"status":"ok"}`; always unauthenticated). |
 
-Server-mode guardrails reject specs with `422 Unprocessable Entity` if:
-- `output` is a local path (must be `s3://`, `gs://`, `mux://`, or `http(s)://` PUT),
-- any local asset resolves outside the bundled `library/` directory (remote `http(s)://` URLs are allowed), or
-- composition bounds exceed `7680×7680`, `120 fps`, `3600s`, or `180,000` frames.
+Server-mode guardrails:
+- When `--api-key` (or `RENDER_API_KEY`) is set, all `/render*` routes require `Authorization: Bearer <key>` (`401 Unauthorized` otherwise).
+- SSRF protection rejects private, loopback, link-local/metadata (`169.254.0.0/16`, `fe80::/10`), CGNAT, ULA, and local hostnames in remote asset URLs, signed PUT outputs, and webhooks (including redirect hops); pass `--allow-private-urls` only for local dev/testing.
+- Rejects specs with `422 Unprocessable Entity` if `output` is a local path, any local asset resolves outside `library/`, or composition bounds exceed `7680×7680`, `120 fps`, `3600s`, or `180,000` frames.
 
 ```bash
 # Submit a job
@@ -371,10 +372,12 @@ curl -N localhost:8080/render/<id>/events
 ```
 
 Job lifecycle: `queued` → `running` (`fetching_assets`, `loading_assets`,
-`initializing_gpu`, `compiling_shaders`, `rendering`, `uploading`) → `done` or
-`failed`. Finished job state is retained for 15 minutes before eviction (connected
-SSE streams are unaffected). On `SIGTERM`/`Ctrl-C`, active SSE streams close,
-new connections stop, in-flight renders finish, and queued jobs fail cleanly.
+`initializing_gpu`, `compiling_shaders`, `rendering`, `uploading`) → `done`,
+`failed`, or `cancelled`. When a webhook URL is provided, the server POSTs the
+terminal `JobState` JSON asynchronously (with bounded timeouts and retries).
+Finished job state is retained for 15 minutes before eviction (connected SSE
+streams are unaffected). On `SIGTERM`/`Ctrl-C`, active SSE streams close, new
+connections stop, in-flight renders finish, and queued jobs fail cleanly.
 
 ## Library Resolution
 

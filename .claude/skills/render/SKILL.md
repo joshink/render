@@ -123,15 +123,19 @@ pow min max clamp`.
 ## Server Mode
 
 ```bash
-render serve --port 8080 --concurrency 1
-curl -s -X POST localhost:8080/render -H 'Content-Type: application/json' --data @spec.json
-curl -N localhost:8080/render/<id>/events
+render serve --port 8080 --concurrency 1 --api-key "$RENDER_API_KEY"
+curl -s -X POST localhost:8080/render -H 'Content-Type: application/json' -H "Authorization: Bearer $RENDER_API_KEY" --data @spec.json
+curl -N -H "Authorization: Bearer $RENDER_API_KEY" localhost:8080/render/<id>/events
+curl -X DELETE -H "Authorization: Bearer $RENDER_API_KEY" localhost:8080/render/<id>
 ```
 
-- Rejects (`422`) local outputs, local assets outside `library/`, and
-  compositions over `7680×7680`, `120 fps`, `3600s`, or `180,000` frames.
-- `POST /render` returns `202` with `Location` header; `503` (`Retry-After: 5`)
-  when full. Finished jobs evict after 15 minutes (`404`).
+- Rejects (`422`) local outputs, local assets outside `library/`, private/
+  loopback/metadata URLs (unless `--allow-private-urls`), and compositions over
+  `7680×7680`, `120 fps`, `3600s`, or `180,000` frames.
+- `POST /render` accepts optional `X-Webhook-Url` (or `?webhook_url=`) for
+  async terminal status callbacks, returns `202` with `Location`, or `503`
+  (`Retry-After: 5`) when full. `DELETE /render/{id}` cancels queued/running
+  jobs. Finished jobs evict after 15 minutes (`404`).
 
 ## Engine Internals
 

@@ -63,6 +63,8 @@ One-shot mode (requires `<SPEC_PATH>` or `-i/--input`):
 | `--port` | u16 | `8080` | Listen port. |
 | `--concurrency` | usize | `1` | Render worker thread count. |
 | `--queue-capacity` | usize | `64` | Max queued jobs before returning `503`. |
+| `--api-key` | string | `$RENDER_API_KEY` | Require `Authorization: Bearer <key>` on `/render*` routes (`/healthz` stays open). |
+| `--allow-private-urls` | flag | `false` | Opt out of SSRF blocking for private/loopback/link-local IP URLs (dev/test only). |
 
 ### 2.3 Overrides
 

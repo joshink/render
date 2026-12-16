@@ -10,12 +10,15 @@ const API_TIMEOUT: Duration = Duration::from_secs(30);
 const UPLOAD_WRITE_TIMEOUT: Duration = Duration::from_secs(300);
 const UPLOAD_READ_TIMEOUT: Duration = Duration::from_secs(120);
 
-fn upload_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+fn upload_agent(allow_redirects: bool) -> ureq::Agent {
+    let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(CONNECT_TIMEOUT)
         .timeout_write(UPLOAD_WRITE_TIMEOUT)
-        .timeout_read(UPLOAD_READ_TIMEOUT)
-        .build()
+        .timeout_read(UPLOAD_READ_TIMEOUT);
+    if !allow_redirects {
+        builder = builder.redirects(0);
+    }
+    builder.build()
 }
 
 fn api_agent() -> ureq::Agent {
@@ -55,6 +58,17 @@ pub fn parse_gs_uri(uri: &str) -> Result<(String, String)> {
 }
 
 pub fn upload_signed_url(local_path: &str, url: &str) -> Result<()> {
+    upload_signed_url_checked(local_path, url, false)
+}
+
+pub fn upload_signed_url_checked(
+    local_path: &str,
+    url: &str,
+    block_private_urls: bool,
+) -> Result<()> {
+    if block_private_urls {
+        crate::download::validate_public_url(url).map_err(RenderError::Upload)?;
+    }
     log::info!("Uploading to signed URL via PUT...");
     let file = File::open(local_path)
         .map_err(|e| RenderError::io(format!("Failed to open local file {}", local_path), e))?;
@@ -78,12 +92,18 @@ pub fn upload_signed_url(local_path: &str, url: &str) -> Result<()> {
 
     // ureq 2.x returns Err(Error::Status(code, response)) for non-2xx responses,
     // so we must match on the error variant to extract the response body.
-    match upload_agent()
+    match upload_agent(!block_private_urls)
         .put(url)
         .set("Content-Type", content_type)
         .send(file)
     {
         Ok(response) => {
+            if block_private_urls && (300..400).contains(&response.status()) {
+                return Err(RenderError::Upload(format!(
+                    "Signed upload URL returned redirect status {}, which is disallowed when private URL blocking is enabled",
+                    response.status()
+                )));
+            }
             log::info!("Upload successful. Status code: {}", response.status());
             Ok(())
         }
@@ -243,7 +263,7 @@ pub fn upload_mux(
     let file = File::open(local_path)
         .map_err(|e| RenderError::io(format!("Failed to open local file {}", local_path), e))?;
 
-    match upload_agent()
+    match upload_agent(true)
         .put(&put_url)
         .set("Content-Type", "video/mp4")
         .send(file)

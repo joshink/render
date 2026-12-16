@@ -11,7 +11,7 @@
 //! forwards these to SSE subscribers).
 
 use crate::config::*;
-use crate::download::fetch_remote_url;
+use crate::download::fetch_remote_url_checked;
 use crate::engine::{
     CompiledShader, RenderContext, RenderTexture, Timeline, CUSTOM_PARAMS_BUFFER_SIZE,
     UNIFORM_SLAB_SIZE,
@@ -19,7 +19,7 @@ use crate::engine::{
 use crate::error::{RenderError, Result};
 use crate::eval::{reset_expression_warnings, sort_value_keyframes};
 use crate::shader_layout::{parse_and_validate_wgsl, reflect_custom_params_layout};
-use crate::upload::{upload_gcs, upload_mux, upload_s3, upload_signed_url};
+use crate::upload::{upload_gcs, upload_mux, upload_s3, upload_signed_url_checked};
 use crate::video::{probe_video, ChildGuard, VideoInfo, VideoPool};
 use log::{error, info, warn};
 use serde::Serialize;
@@ -28,6 +28,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -50,6 +51,23 @@ pub struct RenderOptions {
     pub debug_run_dir: Option<std::path::PathBuf>,
     /// Timestamp (in seconds) rendered for still-image outputs. Defaults to `0.0`.
     pub still_time: f32,
+    /// When `true` (default in `render serve`), reject loopback/private/link-local
+    /// IP targets for remote asset downloads and signed-URL uploads.
+    pub block_private_urls: bool,
+    /// Cooperative cancellation flag checked between pipeline stages and before
+    /// each frame; when set to `true`, [`render`] returns [`RenderError::Cancelled`].
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+fn check_cancelled(opts: &RenderOptions) -> Result<()> {
+    if opts
+        .cancel
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    {
+        return Err(RenderError::Cancelled);
+    }
+    Ok(())
 }
 
 /// Reflected parameter entry returned by [`list_shaders`].
@@ -421,7 +439,18 @@ pub fn resolve_asset_path(path: &str) -> std::path::PathBuf {
 /// Downloads any `http(s)://` asset paths in the spec to local cache files,
 /// rewriting the spec paths in place.
 pub fn fetch_remote_assets(spec: &mut RenderSpec) -> Result<()> {
+    fetch_remote_assets_checked(spec, false, None)
+}
+
+fn fetch_remote_assets_checked(
+    spec: &mut RenderSpec,
+    block_private_urls: bool,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<()> {
     for (asset_id, asset) in &mut spec.assets {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(RenderError::Cancelled);
+        }
         let kind = asset.kind_name();
         let path = asset.path_mut();
         if path.starts_with("http://") || path.starts_with("https://") {
@@ -429,7 +458,7 @@ pub fn fetch_remote_assets(spec: &mut RenderSpec) -> Result<()> {
                 "Fetching remote {} asset '{}' from URL: {}",
                 kind, asset_id, path
             );
-            *path = fetch_remote_url(path).map_err(|e| {
+            *path = fetch_remote_url_checked(path, block_private_urls).map_err(|e| {
                 RenderError::Download(format!(
                     "Failed to fetch remote {} asset '{}': {}",
                     kind, asset_id, e
@@ -1798,6 +1827,10 @@ fn run_render_loop(
 
         let mut loop_error: Option<RenderError> = None;
         for frame in 0..num_frames {
+            if let Err(e) = check_cancelled(opts) {
+                loop_error = Some(e);
+                break;
+            }
             let time = frame as f32 / fps as f32;
             progress(Progress::Rendering {
                 frame,
@@ -1877,6 +1910,7 @@ fn run_render_loop(
         *save_dur += finish_save_start.elapsed();
         report_encode_stats(&render_output_path, spec);
     } else {
+        check_cancelled(opts)?;
         let still_time = if opts.still_time.is_finite() && opts.still_time >= 0.0 {
             opts.still_time
         } else {
@@ -1922,6 +1956,7 @@ fn run_render_loop(
         return Ok(dest_path.to_string());
     }
 
+    check_cancelled(opts)?;
     info!(
         "Uploading rendered output from {} to remote destination {}...",
         render_output_path, dest_path
@@ -1931,7 +1966,8 @@ fn run_render_loop(
 
     let spec_creds = spec.output.credentials();
     let upload_result = if dest_path.starts_with("http://") || dest_path.starts_with("https://") {
-        upload_signed_url(&render_output_path, dest_path).map(|()| dest_path.to_string())
+        upload_signed_url_checked(&render_output_path, dest_path, opts.block_private_urls)
+            .map(|()| dest_path.to_string())
     } else if dest_path.starts_with("s3://") {
         let (key, secret, region) =
             resolve_upload_creds(spec_creds, &opts.aws_key, &opts.aws_secret);
@@ -2005,10 +2041,12 @@ pub fn render(
     // set so warnings from an earlier job on this worker don't suppress its own.
     reset_expression_warnings();
 
+    check_cancelled(opts)?;
     progress(Progress::FetchingAssets);
-    fetch_remote_assets(&mut spec)?;
+    fetch_remote_assets_checked(&mut spec, opts.block_private_urls, opts.cancel.as_ref())?;
     let spec = spec;
 
+    check_cancelled(opts)?;
     info!("Initializing headless video rendering pipeline...");
     info!(
         "Composition size: {}x{}",
@@ -2023,6 +2061,7 @@ pub fn render(
     let font_assets = load_font_assets(&spec)?;
     let img_load_dur = img_load_start.elapsed();
 
+    check_cancelled(opts)?;
     // ── GPU initialisation ───────────────────────────────────────────────
     progress(Progress::InitializingGpu);
     let gpu_init_start = Instant::now();
@@ -2035,6 +2074,7 @@ pub fn render(
     let gpu_res = create_gpu_resources(&device, &queue, &spec);
     let resources_dur = resources_start.elapsed();
 
+    check_cancelled(opts)?;
     // ── Pipeline compilation ─────────────────────────────────────────────
     progress(Progress::CompilingShaders);
     let pipeline_start = Instant::now();
@@ -2187,6 +2227,7 @@ pub fn render(
 
     let output = match loop_result {
         Ok(output) => output,
+        Err(RenderError::Cancelled) => return Err(RenderError::Cancelled),
         Err(e) => {
             // A failed render loop often means the GPU device is lost; force
             // the next job on this thread to re-initialise rather than fail
@@ -2429,6 +2470,23 @@ mod tests {
         assert_eq!(json["composition"]["width"], 1920);
         assert_eq!(json["composition"]["label"], "hello");
         assert_eq!(json["flag"], true);
+    }
+
+    #[test]
+    fn render_aborts_immediately_when_cancelled() {
+        let spec = minimal_spec(serde_json::json!("out.png"));
+        let opts = RenderOptions {
+            cancel: Some(Arc::new(AtomicBool::new(true))),
+            ..Default::default()
+        };
+        let err = render(spec, &opts, &|_| {})
+            .err()
+            .expect("expected render to abort when cancelled");
+        assert!(
+            matches!(err, RenderError::Cancelled),
+            "expected RenderError::Cancelled, got {:?}",
+            err
+        );
     }
 
     #[test]
