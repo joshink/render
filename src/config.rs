@@ -952,6 +952,18 @@ impl RenderSpec {
                             track.id, clip.id, clip.duration
                         ));
                     }
+                    if !clip.offset.is_finite() || clip.offset < 0.0 {
+                        errors.push(format!(
+                            "audio track '{}', clip '{}': offset must be finite and non-negative, got {}",
+                            track.id, clip.id, clip.offset
+                        ));
+                    }
+                    if !clip.trim_start.is_finite() || clip.trim_start < 0.0 {
+                        errors.push(format!(
+                            "audio track '{}', clip '{}': trim_start must be finite and non-negative, got {}",
+                            track.id, clip.id, clip.trim_start
+                        ));
+                    }
                     if !clip.volume.is_finite() || clip.volume < 0.0 {
                         errors.push(format!(
                             "audio track '{}', clip '{}': volume must be finite and non-negative, got {}",
@@ -1883,12 +1895,16 @@ mod validation_tests {
                 "id": "a1",
                 "asset": "bgm",
                 "duration": 2.0,
+                "offset": -1.0,
+                "trim_start": -0.5,
                 "volume": -1.0,
                 "fade_in": -0.2,
                 "fade_out": -0.1
             }]
         }]);
         let err = spec_from(json).validate().unwrap_err().to_string();
+        assert!(err.contains("offset"), "{err}");
+        assert!(err.contains("trim_start"), "{err}");
         assert!(err.contains("volume"), "{err}");
         assert!(err.contains("fade_in"), "{err}");
         assert!(err.contains("fade_out"), "{err}");

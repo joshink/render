@@ -1641,5 +1641,136 @@ fn test_alpha_mov_gif_and_hw_mp4_output_formats() {
         );
     }
 
+    // 4. VP9 .webm preserves straight alpha (corner transparent, center opaque).
+    let webm_path = out_dir.join("overlay.webm");
+    let webm_spec = render::pipeline::finalize_spec(serde_json::json!({
+        "version": "1.0",
+        "output": {
+            "path": webm_path.to_string_lossy(),
+            "encode": { "crf": 28 }
+        },
+        "composition": { "width": 64, "height": 64, "fps": 10, "duration": 0.3 },
+        "assets": {},
+        "tracks": [{
+            "id": "card",
+            "clips": [{
+                "id": "rounded",
+                "type": "solid",
+                "duration": 0.3,
+                "corner_radius": 20.0,
+                "solid_params": { "color": [0.9, 0.3, 0.2, 1.0] }
+            }]
+        }]
+    }))
+    .unwrap();
+    render::pipeline::render(
+        webm_spec,
+        &render::pipeline::RenderOptions::default(),
+        &|_| {},
+    )
+    .unwrap();
+    let webm_frame0 = out_dir.join("webm_frame0.png");
+    let status = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-c:v", "libvpx-vp9", "-i"])
+        .arg(&webm_path)
+        .args(["-frames:v", "1", "-pix_fmt", "rgba"])
+        .arg(&webm_frame0)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "ffmpeg failed to decode .webm alpha frame"
+    );
+    let webm_img = image::open(&webm_frame0).unwrap().to_rgba8();
+    assert!(
+        webm_img.get_pixel(0, 0).0[3] <= 4,
+        "VP9 .webm should preserve transparent rounded corner (got alpha={})",
+        webm_img.get_pixel(0, 0).0[3]
+    );
+    assert!(
+        webm_img.get_pixel(32, 32).0[3] >= 250,
+        "VP9 .webm center should be opaque (got alpha={})",
+        webm_img.get_pixel(32, 32).0[3]
+    );
+
+    let _ = std::fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn test_multi_text_clips_in_same_frame_flush_cleanly() {
+    let out_dir = std::env::temp_dir().join(format!("render_multi_text_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let out_png = out_dir.join("two_texts.png");
+
+    // Two distinct text/box tracks active on the same frame share `text_scratch_texture`,
+    // exercising `FrameBatch::flush_before_text_write`.
+    let spec = render::pipeline::finalize_spec(serde_json::json!({
+        "version": "1.0",
+        "output": out_png.to_string_lossy(),
+        "composition": { "width": 128, "height": 128, "fps": 30, "duration": 1.0 },
+        "assets": {},
+        "tracks": [
+            {
+                "id": "top_badge",
+                "clips": [{
+                    "id": "t1",
+                    "type": "text",
+                    "duration": 1.0,
+                    "text_params": {
+                        "kind": "layout",
+                        "body": {
+                            "type": "zstack",
+                            "alignment": "top",
+                            "children": [{
+                                "type": "box",
+                                "width": 80,
+                                "height": 32,
+                                "background": [1.0, 0.0, 0.0, 1.0]
+                            }]
+                        }
+                    }
+                }]
+            },
+            {
+                "id": "bottom_badge",
+                "clips": [{
+                    "id": "t2",
+                    "type": "text",
+                    "duration": 1.0,
+                    "text_params": {
+                        "kind": "layout",
+                        "body": {
+                            "type": "zstack",
+                            "alignment": "bottom",
+                            "children": [{
+                                "type": "box",
+                                "width": 80,
+                                "height": 32,
+                                "background": [0.0, 0.0, 1.0, 1.0]
+                            }]
+                        }
+                    }
+                }]
+            }
+        ]
+    }))
+    .unwrap();
+
+    render::pipeline::render(spec, &render::pipeline::RenderOptions::default(), &|_| {}).unwrap();
+
+    let img = image::open(&out_png).unwrap().to_rgba8();
+    let top_px = img.get_pixel(64, 16).0;
+    let bot_px = img.get_pixel(64, 112).0;
+    assert_eq!(
+        top_px,
+        [255, 0, 0, 255],
+        "first text clip (red) must not be clobbered by second text clip's scratch write"
+    );
+    assert_eq!(
+        bot_px,
+        [0, 0, 255, 255],
+        "second text clip (blue) should composite cleanly"
+    );
+
     let _ = std::fs::remove_dir_all(&out_dir);
 }

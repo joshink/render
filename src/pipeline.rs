@@ -89,20 +89,36 @@ pub struct ShaderCatalogEntry {
     pub params: Vec<ShaderParamInfo>,
 }
 
+/// Infers whether a WGSL source file is a transition shader based on its path
+/// and source signatures (`TransitionEngineParams` / `tex_to`).
+fn infer_is_transition(path: &std::path::Path, src: &str) -> bool {
+    path.components().any(|c| c.as_os_str() == "transitions")
+        || src.contains("TransitionEngineParams")
+        || src.contains("tex_to")
+}
+
+/// Scans `library/effects/` and `library/transitions/`, returning `(path, is_transition)`.
+fn discover_library_shaders(lib_path: &std::path::Path) -> Vec<(PathBuf, bool)> {
+    let mut out = Vec::new();
+    let mut effects = Vec::new();
+    collect_wgsl_files(&lib_path.join("effects"), &mut effects);
+    out.extend(effects.into_iter().map(|p| (p, false)));
+
+    let mut transitions = Vec::new();
+    collect_wgsl_files(&lib_path.join("transitions"), &mut transitions);
+    out.extend(transitions.into_iter().map(|p| (p, true)));
+    out
+}
+
 /// Scans `library/effects/`, `library/transitions/`, and any extra
 /// `include_paths`, reflecting each shader's parameters via `naga` plus any
 /// embedded `EFFECTS_METADATA` / `TRANSITION_METADATA` defaults.
 pub fn list_shaders(include_paths: &[PathBuf]) -> Result<Vec<ShaderCatalogEntry>> {
     let lib_path = get_library_path();
-    let mut files: Vec<(PathBuf, Option<bool>)> = Vec::new();
-
-    let mut effect_files = Vec::new();
-    collect_wgsl_files(&lib_path.join("effects"), &mut effect_files);
-    files.extend(effect_files.into_iter().map(|p| (p, Some(false))));
-
-    let mut transition_files = Vec::new();
-    collect_wgsl_files(&lib_path.join("transitions"), &mut transition_files);
-    files.extend(transition_files.into_iter().map(|p| (p, Some(true))));
+    let mut files: Vec<(PathBuf, Option<bool>)> = discover_library_shaders(&lib_path)
+        .into_iter()
+        .map(|(p, is_tr)| (p, Some(is_tr)))
+        .collect();
 
     let mut extra_files = Vec::new();
     for dir in include_paths {
@@ -126,12 +142,8 @@ pub fn list_shaders(include_paths: &[PathBuf]) -> Result<Vec<ShaderCatalogEntry>
         let transition_meta = extract_transition_metadata(&src)
             .and_then(|s| serde_json::from_str::<TransitionMetadata>(&s).ok());
 
-        let is_tr = forced_is_tr.unwrap_or_else(|| {
-            transition_meta.is_some()
-                || path.components().any(|c| c.as_os_str() == "transitions")
-                || src.contains("TransitionEngineParams")
-                || src.contains("tex_to")
-        });
+        let is_tr = forced_is_tr
+            .unwrap_or_else(|| transition_meta.is_some() || infer_is_transition(&path, &src));
 
         let id = transition_meta
             .as_ref()
@@ -1211,18 +1223,9 @@ fn compile_pipelines(spec: &RenderSpec, include_paths: &[PathBuf]) -> Result<Pip
 
         // Index library shaders cheaply by filename stem (no file reads yet).
         let mut library_index: HashMap<String, (PathBuf, bool)> = HashMap::new();
-        let mut lib_effect_files = Vec::new();
-        collect_wgsl_files(&lib_path.join("effects"), &mut lib_effect_files);
-        for path in lib_effect_files {
+        for (path, is_tr) in discover_library_shaders(&lib_path) {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                library_index.insert(stem.to_string(), (path, false));
-            }
-        }
-        let mut lib_transition_files = Vec::new();
-        collect_wgsl_files(&lib_path.join("transitions"), &mut lib_transition_files);
-        for path in lib_transition_files {
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                library_index.insert(stem.to_string(), (path, true));
+                library_index.insert(stem.to_string(), (path, is_tr));
             }
         }
 
@@ -1239,8 +1242,7 @@ fn compile_pipelines(spec: &RenderSpec, include_paths: &[PathBuf]) -> Result<Pip
                     RenderError::io(format!("Failed to read shader {:?}", resolved_path), e)
                 })?;
                 let is_tr = transition_shaders.contains(asset_id)
-                    || shader_str.contains("TransitionEngineParams")
-                    || shader_str.contains("tex_to");
+                    || infer_is_transition(&resolved_path, &shader_str);
                 let entry = compile_shader_source(gpu, asset_id, &shader_str, is_tr)?;
                 register_shader_metadata(&mut registry, asset_id, &entry);
                 custom_shader_pipelines.insert(asset_id.clone(), entry.compiled);
@@ -1285,13 +1287,8 @@ fn compile_pipelines(spec: &RenderSpec, include_paths: &[PathBuf]) -> Result<Pip
                 if !required_ids.contains(&key) || custom_shader_pipelines.contains_key(&key) {
                     continue;
                 }
-                let is_in_transitions_dir = file_path
-                    .components()
-                    .any(|c| c.as_os_str() == "transitions");
-                let is_tr = is_in_transitions_dir
-                    || transition_shaders.contains(&key)
-                    || shader_str.contains("TransitionEngineParams")
-                    || shader_str.contains("tex_to");
+                let is_tr = transition_shaders.contains(&key)
+                    || infer_is_transition(&file_path, &shader_str);
                 let entry = compile_shader_source(gpu, &key, &shader_str, is_tr)?;
                 register_shader_metadata(&mut registry, &key, &entry);
                 custom_shader_pipelines.insert(key, entry.compiled);
@@ -1501,6 +1498,23 @@ fn build_ffmpeg_args(
     ffmpeg_args
 }
 
+/// Pushes `-maxrate` + 2× `-bufsize` VBV cap arguments when `encode.max_bitrate`
+/// is configured, returning the parsed target bitrate in bits/sec.
+fn push_bitrate_cap_args(
+    ffmpeg_args: &mut Vec<String>,
+    encode: Option<&EncodeConfig>,
+) -> Option<u64> {
+    let rate = encode.and_then(|e| e.max_bitrate.as_deref())?;
+    let bps = crate::config::parse_bitrate(rate)?;
+    ffmpeg_args.extend([
+        "-maxrate".to_string(),
+        bps.to_string(),
+        "-bufsize".to_string(),
+        (bps * 2).to_string(),
+    ]);
+    Some(bps)
+}
+
 /// Pushes video encoder arguments for the target [`OutputFormat`], applying
 /// optional `encode` settings (`crf`, `preset`, `max_bitrate`, `hw`).
 fn push_video_codec_args(ffmpeg_args: &mut Vec<String>, spec: &RenderSpec, format: OutputFormat) {
@@ -1542,16 +1556,7 @@ fn push_video_codec_args(ffmpeg_args: &mut Vec<String>, spec: &RenderSpec, forma
                 "-crf".to_string(),
                 crf.to_string(),
             ]);
-            if let Some(rate) = encode.and_then(|e| e.max_bitrate.as_deref()) {
-                if let Some(bps) = crate::config::parse_bitrate(rate) {
-                    ffmpeg_args.extend([
-                        "-maxrate".to_string(),
-                        bps.to_string(),
-                        "-bufsize".to_string(),
-                        (bps * 2).to_string(),
-                    ]);
-                }
-            }
+            push_bitrate_cap_args(ffmpeg_args, encode);
             return;
         }
         OutputFormat::Gif | OutputFormat::Image => return,
@@ -1559,73 +1564,61 @@ fn push_video_codec_args(ffmpeg_args: &mut Vec<String>, spec: &RenderSpec, forma
     }
 
     let use_hw = encode.and_then(|e| e.hw).unwrap_or(false);
+    let max_bps = encode
+        .and_then(|e| e.max_bitrate.as_deref())
+        .and_then(crate::config::parse_bitrate);
+
     if use_hw {
         #[cfg(target_os = "macos")]
         {
-            ffmpeg_args.extend([
-                "-c:v".to_string(),
-                "h264_videotoolbox".to_string(),
-                "-pix_fmt".to_string(),
-                "yuv420p".to_string(),
-                "-movflags".to_string(),
-                "+faststart".to_string(),
-            ]);
+            ffmpeg_args.extend(["-c:v".to_string(), "h264_videotoolbox".to_string()]);
             // Map x264-style CRF (0..=51, lower=better) onto VideoToolbox `-q:v`
-            // (1..=100, higher=better) when no explicit bitrate cap is provided.
+            // (1..=100, higher=better). When only `max_bitrate` is specified,
+            // also set `-b:v` so VideoToolbox does not fall back to its low
+            // default average bitrate.
             if let Some(crf) = encode.and_then(|e| e.crf) {
                 let q = (((51u32.saturating_sub(crf as u32)) * 100) / 51).clamp(1, 100);
                 ffmpeg_args.extend(["-q:v".to_string(), q.to_string()]);
-            } else if encode.and_then(|e| e.max_bitrate.as_ref()).is_none() {
+            } else if let Some(bps) = max_bps {
+                ffmpeg_args.extend(["-b:v".to_string(), bps.to_string()]);
+            } else {
                 ffmpeg_args.extend(["-q:v".to_string(), "65".to_string()]);
             }
         }
         #[cfg(not(target_os = "macos"))]
         {
-            ffmpeg_args.extend([
-                "-c:v".to_string(),
-                "h264_nvenc".to_string(),
-                "-pix_fmt".to_string(),
-                "yuv420p".to_string(),
-                "-movflags".to_string(),
-                "+faststart".to_string(),
-            ]);
+            ffmpeg_args.extend(["-c:v".to_string(), "h264_nvenc".to_string()]);
             if let Some(crf) = encode.and_then(|e| e.crf) {
-                ffmpeg_args.extend(["-cq".to_string(), crf.to_string()]);
+                // NVENC requires `-rc vbr -b:v 0` for constant-quality `-cq`.
+                ffmpeg_args.extend([
+                    "-rc".to_string(),
+                    "vbr".to_string(),
+                    "-b:v".to_string(),
+                    "0".to_string(),
+                    "-cq".to_string(),
+                    crf.to_string(),
+                ]);
             }
         }
     } else {
-        ffmpeg_args.push("-c:v".to_string());
-        ffmpeg_args.push("libx264".to_string());
-        // yuv420p for the widest player support. Raw rgba input otherwise drives
-        // libx264 to yuv444p, which Safari, QuickTime, and hardware decoders reject.
-        ffmpeg_args.push("-pix_fmt".to_string());
-        ffmpeg_args.push("yuv420p".to_string());
-        // Move the moov atom to the front so MP4s stream immediately in web and
-        // mobile players without waiting for a full download.
-        ffmpeg_args.push("-movflags".to_string());
-        ffmpeg_args.push("+faststart".to_string());
-
+        ffmpeg_args.extend(["-c:v".to_string(), "libx264".to_string()]);
         if let Some(crf) = encode.and_then(|e| e.crf) {
-            ffmpeg_args.push("-crf".to_string());
-            ffmpeg_args.push(crf.to_string());
+            ffmpeg_args.extend(["-crf".to_string(), crf.to_string()]);
         }
         if let Some(preset) = encode.and_then(|e| e.preset.as_deref()) {
-            ffmpeg_args.push("-preset".to_string());
-            ffmpeg_args.push(preset.to_string());
+            ffmpeg_args.extend(["-preset".to_string(), preset.to_string()]);
         }
     }
 
-    if let Some(rate) = encode.and_then(|e| e.max_bitrate.as_deref()) {
-        // Already validated; a parse failure here would mean the spec skipped
-        // validate_references, so silently dropping the cap is the safe move.
-        if let Some(bps) = crate::config::parse_bitrate(rate) {
-            ffmpeg_args.push("-maxrate".to_string());
-            ffmpeg_args.push(bps.to_string());
-            // Enforce VBV ceiling with a 2-second window at the cap.
-            ffmpeg_args.push("-bufsize".to_string());
-            ffmpeg_args.push((bps * 2).to_string());
-        }
-    }
+    // yuv420p for the widest player support and `+faststart` so MP4s stream
+    // immediately in web and mobile players without waiting for a full download.
+    ffmpeg_args.extend([
+        "-pix_fmt".to_string(),
+        "yuv420p".to_string(),
+        "-movflags".to_string(),
+        "+faststart".to_string(),
+    ]);
+    push_bitrate_cap_args(ffmpeg_args, encode);
 }
 
 /// Effective bitrate above this many bits per pixel per frame triggers the
@@ -2211,6 +2204,8 @@ pub fn render(
         uniform_buffer: gpu_res.uniform_buffer,
         uniform_buffer_size: gpu_res.uniform_buffer_size,
         uniform_alignment: gpu_res.uniform_alignment,
+        uniform_staging: std::cell::RefCell::new(Vec::with_capacity(4096)),
+        dirty_video_assets: std::cell::RefCell::new(HashSet::new()),
         compositor_pipeline: p_set.compositor_pipeline,
         compositor_bind_group_layout: p_set.compositor_bind_group_layout,
         custom_shader_pipelines: p_set.custom_shader_pipelines,
@@ -2353,6 +2348,33 @@ mod tests {
             .params
             .iter()
             .any(|p| p.name == "intensity" && p.wgsl_type == "f32"));
+
+        // Include path overrides a built-in shader ID in the catalog.
+        let dir = std::env::temp_dir().join(format!("render_inc_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let override_wgsl = dir.join("grayscale.wgsl");
+        std::fs::write(
+            &override_wgsl,
+            r#"
+@group(0) @binding(0) var input_tex: texture_2d<f32>;
+@group(0) @binding(1) var output_tex: texture_storage_2d<rgba8unorm, write>;
+struct EngineParams { time: f32, clip_time: f32, progress: f32, width: u32, height: u32 }
+@group(0) @binding(2) var<uniform> engine: EngineParams;
+struct CustomParams { strength: f32 }
+@group(0) @binding(3) var<uniform> params: CustomParams;
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= engine.width || id.y >= engine.height) { return; }
+    textureStore(output_tex, vec2<i32>(id.xy), textureLoad(input_tex, vec2<i32>(id.xy), 0));
+}
+"#,
+        )
+        .unwrap();
+        let with_inc =
+            list_shaders(std::slice::from_ref(&dir)).expect("list_shaders with -I should succeed");
+        let gray = with_inc.iter().find(|e| e.id == "grayscale").unwrap();
+        assert!(gray.params.iter().any(|p| p.name == "strength"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2464,7 +2486,7 @@ mod tests {
         assert!(fc.contains("palettegen=reserve_transparent=1"), "{fc}");
         assert!(fc.contains("paletteuse"), "{fc}");
 
-        // Hardware H.264 .mp4
+        // Hardware H.264 .mp4 (with crf, and with max_bitrate-only)
         let hw_spec = minimal_spec(serde_json::json!({
             "path": "fast.mp4",
             "encode": { "hw": true, "crf": 25 }
@@ -2474,10 +2496,20 @@ mod tests {
         {
             assert_eq!(value_after(&hw_args, "-c:v"), Some("h264_videotoolbox"));
             assert!(value_after(&hw_args, "-q:v").is_some());
+
+            let hw_cap = minimal_spec(serde_json::json!({
+                "path": "capped.mp4",
+                "encode": { "hw": true, "max_bitrate": "8M" }
+            }));
+            let hw_cap_args = build_ffmpeg_args(&hw_cap, &[], "capped.mp4");
+            assert_eq!(value_after(&hw_cap_args, "-b:v"), Some("8000000"));
+            assert_eq!(value_after(&hw_cap_args, "-maxrate"), Some("8000000"));
         }
         #[cfg(not(target_os = "macos"))]
         {
             assert_eq!(value_after(&hw_args, "-c:v"), Some("h264_nvenc"));
+            assert_eq!(value_after(&hw_args, "-rc"), Some("vbr"));
+            assert_eq!(value_after(&hw_args, "-b:v"), Some("0"));
             assert_eq!(value_after(&hw_args, "-cq"), Some("25"));
         }
     }

@@ -147,6 +147,10 @@ pub struct RenderContext {
     pub(crate) uniform_buffer: wgpu::Buffer,
     pub(crate) uniform_buffer_size: usize,
     pub(crate) uniform_alignment: usize,
+    /// Reused CPU staging buffer for per-frame dynamic uniform packing.
+    pub(crate) uniform_staging: RefCell<Vec<u8>>,
+    /// Reused per-batch set of video asset IDs bound in the pending encoder.
+    pub(crate) dirty_video_assets: RefCell<HashSet<String>>,
     pub(crate) compositor_pipeline: Arc<wgpu::ComputePipeline>,
     pub(crate) compositor_bind_group_layout: Arc<wgpu::BindGroupLayout>,
     pub(crate) custom_shader_pipelines: std::collections::HashMap<String, CompiledShader>,
@@ -168,34 +172,45 @@ fn align_up(value: usize, align: usize) -> usize {
 /// aligned dynamic-offset uniform writes for a single frame into one
 /// `wgpu::CommandEncoder` submission.
 ///
+/// The encoder is created lazily so the final [`Self::finish`] never allocates
+/// a trailing unused `CommandEncoder`, and the uniform staging / video tracking
+/// scratch buffers are borrowed from [`RenderContext`] and reused across frames.
+///
 /// Flushes early only when:
 /// - the shared uniform slab fills up, or
 /// - a `queue.write_texture` is about to overwrite `text_scratch_texture` or a
 ///   video texture that an earlier unsubmitted pass in this batch already bound.
 struct FrameBatch<'a> {
     ctx: &'a RenderContext,
-    encoder: wgpu::CommandEncoder,
-    uniform_staging: Vec<u8>,
-    has_commands: bool,
+    encoder: Option<wgpu::CommandEncoder>,
+    uniform_staging: std::cell::RefMut<'a, Vec<u8>>,
+    dirty_video_assets: std::cell::RefMut<'a, HashSet<String>>,
     text_scratch_in_use: bool,
-    dirty_video_assets: HashSet<String>,
 }
 
 impl<'a> FrameBatch<'a> {
     fn new(ctx: &'a RenderContext) -> Self {
-        let encoder = ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Frame Command Encoder"),
-            });
+        let mut uniform_staging = ctx.uniform_staging.borrow_mut();
+        uniform_staging.clear();
+        let mut dirty_video_assets = ctx.dirty_video_assets.borrow_mut();
+        dirty_video_assets.clear();
         Self {
             ctx,
-            encoder,
-            uniform_staging: Vec::with_capacity(4096),
-            has_commands: false,
+            encoder: None,
+            uniform_staging,
+            dirty_video_assets,
             text_scratch_in_use: false,
-            dirty_video_assets: HashSet::new(),
         }
+    }
+
+    fn encoder(&mut self) -> &mut wgpu::CommandEncoder {
+        self.encoder.get_or_insert_with(|| {
+            self.ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Frame Command Encoder"),
+                })
+        })
     }
 
     fn ensure_uniform_room(&mut self, bytes_needed: usize) {
@@ -231,9 +246,9 @@ impl<'a> FrameBatch<'a> {
     }
 
     fn flush(&mut self) {
-        if !self.has_commands && self.uniform_staging.is_empty() {
+        let Some(encoder) = self.encoder.take() else {
             return;
-        }
+        };
         if !self.uniform_staging.is_empty() {
             let padded_len = align_up(self.uniform_staging.len(), 4);
             self.uniform_staging.resize(padded_len, 0);
@@ -242,18 +257,15 @@ impl<'a> FrameBatch<'a> {
                 .write_buffer(&self.ctx.uniform_buffer, 0, &self.uniform_staging);
             self.uniform_staging.clear();
         }
-        let finished = std::mem::replace(
-            &mut self.encoder,
-            self.ctx
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Frame Command Encoder"),
-                }),
-        );
-        self.ctx.queue.submit(Some(finished.finish()));
-        self.has_commands = false;
+        self.ctx.queue.submit(Some(encoder.finish()));
         self.text_scratch_in_use = false;
         self.dirty_video_assets.clear();
+    }
+
+    /// Consumes the batch and submits any pending GPU work without allocating
+    /// a replacement `CommandEncoder`.
+    fn finish(mut self) {
+        self.flush();
     }
 }
 
@@ -468,14 +480,14 @@ impl RenderContext {
             }
         }
 
-        self.readback_pixels(&mut batch, current_input, spec)
+        self.readback_pixels(batch, current_input, spec)
     }
 
     /// Clears the given texture to transparent black (`rgba(0,0,0,0)`) using
     /// a GPU render pass recorded into `batch`.
     fn clear_canvas(&self, batch: &mut FrameBatch<'_>, texture: &RenderTexture) {
         let _render_pass = batch
-            .encoder
+            .encoder()
             .begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Clear Render Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -495,7 +507,6 @@ impl RenderContext {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-        batch.has_commands = true;
     }
 
     /// Shared compositor compute pass dispatch: stages `comp_params` into the
@@ -538,17 +549,17 @@ impl RenderContext {
         });
 
         {
-            let mut compute_pass = batch
-                .encoder
-                .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some(label),
-                    timestamp_writes: None,
-                });
+            let mut compute_pass =
+                batch
+                    .encoder()
+                    .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some(label),
+                        timestamp_writes: None,
+                    });
             compute_pass.set_pipeline(&self.compositor_pipeline);
             compute_pass.set_bind_group(0, &bind_group, &[offset]);
             compute_pass.dispatch_workgroups(self.workgroups_x, self.workgroups_y, 1);
         }
-        batch.has_commands = true;
         std::mem::swap(current_input, current_output);
     }
 
@@ -938,17 +949,17 @@ impl RenderContext {
         });
 
         {
-            let mut compute_pass = batch
-                .encoder
-                .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some(&format!("Effect Compute Pass: {}", shader_id)),
-                    timestamp_writes: None,
-                });
+            let mut compute_pass =
+                batch
+                    .encoder()
+                    .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some(&format!("Effect Compute Pass: {}", shader_id)),
+                        timestamp_writes: None,
+                    });
             compute_pass.set_pipeline(&compiled.pipeline);
             compute_pass.set_bind_group(0, &bind_group, &[engine_offset, custom_offset]);
             compute_pass.dispatch_workgroups(self.workgroups_x, self.workgroups_y, 1);
         }
-        batch.has_commands = true;
         if let Some(ref asset_id) = depth_asset_id {
             batch.mark_video_asset_used(asset_id);
         }
@@ -1130,17 +1141,17 @@ impl RenderContext {
         });
 
         {
-            let mut compute_pass = batch
-                .encoder
-                .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some(&format!("Transition Compute Pass: {}", shader_id)),
-                    timestamp_writes: None,
-                });
+            let mut compute_pass =
+                batch
+                    .encoder()
+                    .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some(&format!("Transition Compute Pass: {}", shader_id)),
+                        timestamp_writes: None,
+                    });
             compute_pass.set_pipeline(&compiled.pipeline);
             compute_pass.set_bind_group(0, &bind_group, &[tr_offset, custom_offset]);
             compute_pass.dispatch_workgroups(self.workgroups_x, self.workgroups_y, 1);
         }
-        batch.has_commands = true;
         Ok(())
     }
 
@@ -1150,7 +1161,7 @@ impl RenderContext {
         source: &RenderTexture,
         destination: &RenderTexture,
     ) {
-        batch.encoder.copy_texture_to_texture(
+        batch.encoder().copy_texture_to_texture(
             wgpu::ImageCopyTexture {
                 texture: &source.texture,
                 mip_level: 0,
@@ -1165,7 +1176,6 @@ impl RenderContext {
             },
             self.texture_size,
         );
-        batch.has_commands = true;
     }
 
     /// Copies the final composited texture back to the CPU and returns the
@@ -1192,11 +1202,11 @@ impl RenderContext {
     /// identical to flattening onto black.
     fn readback_pixels(
         &self,
-        batch: &mut FrameBatch<'_>,
+        mut batch: FrameBatch<'_>,
         source_texture: &RenderTexture,
         spec: &RenderSpec,
     ) -> Result<Vec<u8>> {
-        batch.encoder.copy_texture_to_buffer(
+        batch.encoder().copy_texture_to_buffer(
             wgpu::ImageCopyTexture {
                 texture: &source_texture.texture,
                 mip_level: 0,
@@ -1213,8 +1223,7 @@ impl RenderContext {
             },
             self.texture_size,
         );
-        batch.has_commands = true;
-        batch.flush();
+        batch.finish();
 
         let buffer_slice = self.readback_buffer.slice(..);
         let (sender, receiver) = std::sync::mpsc::channel();

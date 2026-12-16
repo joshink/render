@@ -867,7 +867,21 @@ fn build_keyframe(node: &KdlNode) -> Result<Value, String> {
         for c in children.nodes() {
             match c.name().value() {
                 "ease" | "easing" => {
-                    m.insert("easing".into(), numeric_array(c));
+                    let args = positional_args(c);
+                    if args.len() == 1 && args[0].as_string().is_some() {
+                        m.insert("easing".into(), value_to_json(args[0]));
+                    } else if args.len() == 4
+                        && args
+                            .iter()
+                            .all(|v| v.as_integer().is_some() || v.as_float().is_some())
+                    {
+                        m.insert("easing".into(), numeric_array(c));
+                    } else {
+                        return Err(
+                            "`key > ease` expects either a single curve name/string or 4 cubic-bezier numbers"
+                                .into(),
+                        );
+                    }
                 }
                 other => return Err(format!("unknown child `{other}` in `key`")),
             }
@@ -1377,5 +1391,23 @@ mod tests {
         assert!(txt["shadow_color"].is_array());
         assert_eq!(txt["shadow_offset"], serde_json::json!([0, 4]));
         assert_valid(src);
+
+        // Invalid key > ease child (only 2 numbers) must fail with a clear KDL error.
+        let bad_ease = r##"
+            composition width=100 height=100 fps=30 duration=1.0
+            output "out.png"
+            track "t" {
+                solid "s" 1.0 color="#FFFFFF" {
+                    transform {
+                        opacity {
+                            key 0.0 0.0 { ease 0.2 0.8 }
+                            key 1.0 1.0
+                        }
+                    }
+                }
+            }
+        "##;
+        let err = kdl_to_spec_json(bad_ease).unwrap_err().to_string();
+        assert!(err.contains("4 cubic-bezier numbers"), "got: {err}");
     }
 }

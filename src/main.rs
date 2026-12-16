@@ -458,27 +458,51 @@ fn collect_overrides(opts: &Opts) -> Vec<(String, String)> {
     overrides
 }
 
-/// Runs one render pass, returning the list of local file paths to watch in
-/// `--watch` mode.
+struct RenderPassResult {
+    watch_paths: Vec<std::path::PathBuf>,
+    outcome: std::result::Result<(), String>,
+}
+
+/// Runs one render pass, returning both the resolved local file paths to watch
+/// in `--watch` mode (even when rendering fails after spec parse, e.g. on a
+/// WGSL syntax error) and the pass outcome.
 fn execute_render_pass(
     spec_path: &std::path::Path,
     overrides: &[(String, String)],
     debug_dir: Option<&std::path::Path>,
     emit_json: bool,
     base_options: &RenderOptions,
-) -> std::result::Result<Vec<std::path::PathBuf>, String> {
+) -> RenderPassResult {
     let start_time = Instant::now();
     let mut render_options = base_options.clone();
+    let mut watch_paths = vec![spec_path.to_path_buf()];
+    watch_paths.extend(render_options.include_paths.iter().cloned());
 
     let run_dir_path = debug_dir.map(|d| resolve_debug_run_dir(d, spec_path));
     if let Some(ref run_dir) = run_dir_path {
-        setup_logging(run_dir)
-            .map_err(|e| format!("Error setting up debug directory {:?}: {}", run_dir, e))?;
+        if let Err(e) = setup_logging(run_dir) {
+            return RenderPassResult {
+                watch_paths,
+                outcome: Err(format!(
+                    "Error setting up debug directory {:?}: {}",
+                    run_dir, e
+                )),
+            };
+        }
     }
     render_options.debug_run_dir = run_dir_path;
 
     let spec_start = Instant::now();
-    let mut spec_value = pipeline::load_spec_file(spec_path).map_err(|e| e.to_string())?;
+    let mut spec_value = match pipeline::load_spec_file(spec_path) {
+        Ok(v) => v,
+        Err(e) => {
+            teardown_file_logging();
+            return RenderPassResult {
+                watch_paths,
+                outcome: Err(e.to_string()),
+            };
+        }
+    };
 
     for (path, val) in overrides {
         let path = if path == "output" && spec_value.get("output").is_some_and(|o| o.is_object()) {
@@ -486,35 +510,57 @@ fn execute_render_pass(
         } else {
             path.as_str()
         };
-        pipeline::apply_override(&mut spec_value, path, val)
-            .map_err(|e| format!("Error applying override ({} = {}): {}", path, val, e))?;
+        if let Err(e) = pipeline::apply_override(&mut spec_value, path, val) {
+            teardown_file_logging();
+            return RenderPassResult {
+                watch_paths,
+                outcome: Err(format!(
+                    "Error applying override ({} = {}): {}",
+                    path, val, e
+                )),
+            };
+        }
     }
 
     if emit_json {
         sort_value_keyframes(&mut spec_value);
-        let json = serde_json::to_string_pretty(&spec_value)
-            .map_err(|e| format!("Failed to serialize spec: {}", e))?;
-        println!("{}", json);
+        let outcome = match serde_json::to_string_pretty(&spec_value) {
+            Ok(json) => {
+                println!("{}", json);
+                Ok(())
+            }
+            Err(e) => Err(format!("Failed to serialize spec: {}", e)),
+        };
         teardown_file_logging();
-        return Ok(vec![spec_path.to_path_buf()]);
+        return RenderPassResult {
+            watch_paths,
+            outcome,
+        };
     }
 
-    let spec = pipeline::finalize_spec(spec_value).map_err(|e| e.to_string())?;
+    let spec = match pipeline::finalize_spec(spec_value) {
+        Ok(s) => s,
+        Err(e) => {
+            teardown_file_logging();
+            return RenderPassResult {
+                watch_paths,
+                outcome: Err(e.to_string()),
+            };
+        }
+    };
     let spec_load_dur = spec_start.elapsed();
 
-    let mut watch_paths = vec![spec_path.to_path_buf()];
     for asset in spec.assets.values() {
         let p = asset.path();
         if !render::download::is_http_url(p) {
             watch_paths.push(pipeline::resolve_asset_path(p));
         }
     }
-    watch_paths.extend(render_options.include_paths.iter().cloned());
 
     let dest_is_mux = spec.output.is_mux();
     let result = pipeline::render(spec, &render_options, &|_| {});
 
-    match result {
+    let outcome = match result {
         Ok(outcome) => {
             if dest_is_mux {
                 println!("{}", outcome.output);
@@ -523,17 +569,18 @@ fn execute_render_pass(
             timings.total = start_time.elapsed();
             timings.spec_load = Some(spec_load_dur);
             pipeline::print_performance_profile(&timings);
-            teardown_file_logging();
-            Ok(watch_paths)
+            Ok(())
         }
-        Err(e) => {
-            teardown_file_logging();
-            Err(format!(
-                "Render failed after {:?}: {}",
-                start_time.elapsed(),
-                e
-            ))
-        }
+        Err(e) => Err(format!(
+            "Render failed after {:?}: {}",
+            start_time.elapsed(),
+            e
+        )),
+    };
+    teardown_file_logging();
+    RenderPassResult {
+        watch_paths,
+        outcome,
     }
 }
 
@@ -579,32 +626,31 @@ fn run_cli(opts: Opts, render_options: RenderOptions) {
     let overrides = collect_overrides(&opts);
 
     if !opts.watch {
-        if let Err(e) = execute_render_pass(
+        let pass = execute_render_pass(
             &spec_path,
             &overrides,
             opts.debug.as_deref(),
             opts.emit_json,
             &render_options,
-        ) {
+        );
+        if let Err(e) = pass.outcome {
             error!("{}", e);
             std::process::exit(1);
         }
         return;
     }
 
-    let mut watch_paths = match execute_render_pass(
+    let initial = execute_render_pass(
         &spec_path,
         &overrides,
         opts.debug.as_deref(),
         opts.emit_json,
         &render_options,
-    ) {
-        Ok(paths) => paths,
-        Err(e) => {
-            error!("{}", e);
-            vec![spec_path.clone()]
-        }
-    };
+    );
+    if let Err(e) = initial.outcome {
+        error!("{}", e);
+    }
+    let mut watch_paths = initial.watch_paths;
 
     let mut last_snapshot = snapshot_mtimes(&watch_paths);
     eprintln!(
@@ -617,17 +663,44 @@ fn run_cli(opts: Opts, render_options: RenderOptions) {
         let current = snapshot_mtimes(&watch_paths);
         if current != last_snapshot {
             eprintln!("[INFO] Change detected, re-rendering...");
-            match execute_render_pass(
+            let pass = execute_render_pass(
                 &spec_path,
                 &overrides,
                 opts.debug.as_deref(),
                 opts.emit_json,
                 &render_options,
-            ) {
-                Ok(paths) => watch_paths = paths,
-                Err(e) => error!("{}", e),
+            );
+            watch_paths = pass.watch_paths;
+            if let Err(e) = pass.outcome {
+                error!("{}", e);
             }
             last_snapshot = snapshot_mtimes(&watch_paths);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_mtimes_detects_directory_file_updates() {
+        let dir = std::env::temp_dir().join(format!("render_watch_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("shader.wgsl");
+        std::fs::write(&file, "v1").unwrap();
+
+        let before = snapshot_mtimes(std::slice::from_ref(&dir));
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].0, file);
+
+        // Add a second file in the watched directory; snapshot must differ.
+        let file2 = dir.join("extra.wgsl");
+        std::fs::write(&file2, "v2").unwrap();
+        let after = snapshot_mtimes(std::slice::from_ref(&dir));
+        assert_ne!(before, after);
+        assert_eq!(after.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

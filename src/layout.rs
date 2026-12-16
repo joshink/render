@@ -915,23 +915,33 @@ impl ResolvedNode {
                     }
                 }
 
-                // Draw all shadows behind the foreground glyphs so no letter's
-                // shadow can paint over an earlier letter's fill.
+                // Render each glyph bitmap once via swash, then reuse it for
+                // both the shadow pass (behind all letters) and foreground pass.
+                let rendered_glyphs: Vec<(swash::scale::image::Image, GlyphTransform, f32)> =
+                    draw_queue
+                        .into_iter()
+                        .filter_map(|(gid, xform, alpha_factor)| {
+                            render_glyph_image(gid, &mut scaler)
+                                .map(|img| (img, xform, alpha_factor))
+                        })
+                        .collect();
+
                 if let Some(sc) = active_shadow {
-                    for &(gid, mut xform, alpha_factor) in &draw_queue {
+                    for (g_img, xform, alpha_factor) in &rendered_glyphs {
                         let shadow_alpha = alpha_factor * sc[3];
                         if shadow_alpha > 0.0 {
-                            xform.dx += shadow_offset[0];
-                            xform.dy += shadow_offset[1];
-                            xform.alpha = shadow_alpha;
-                            rasterize_glyph(gid, xform, &sc, true, &mut scaler, dest);
+                            let mut shadow_xform = *xform;
+                            shadow_xform.dx += shadow_offset[0];
+                            shadow_xform.dy += shadow_offset[1];
+                            shadow_xform.alpha = shadow_alpha;
+                            blit_glyph_image(g_img, shadow_xform, &sc, true, dest);
                         }
                     }
                 }
 
-                for &(gid, xform, _) in &draw_queue {
+                for (g_img, xform, _) in &rendered_glyphs {
                     if xform.alpha > 0.0 {
-                        rasterize_glyph(gid, xform, color, false, &mut scaler, dest);
+                        blit_glyph_image(g_img, *xform, color, false, dest);
                     }
                 }
             }
@@ -1006,33 +1016,64 @@ fn rasterize_rounded_box(dest: &mut image::RgbaImage, frame: Rect, style: &BoxSt
         None => f_pm,
     };
 
+    // Interior rect strictly inside both the corner radius and border thickness:
+    // every pixel here has outer_cov == 1.0 and border_frac == 0.0, skipping
+    // per-pixel hypot/smoothstep math across large solid banners.
+    let inset = (r.max(bw) + 1.0).ceil();
+    let inner_x0 = ((frame.x + inset).ceil() as i32).clamp(start_x, end_x);
+    let inner_x1 = ((frame.x + frame.width - inset).floor() as i32).clamp(inner_x0, end_x);
+    let inner_y0 = ((frame.y + inset).ceil() as i32).clamp(start_y, end_y);
+    let inner_y1 = ((frame.y + frame.height - inset).floor() as i32).clamp(inner_y0, end_y);
+    let opaque_fill_rgba = fill.filter(|c| c[3] >= 1.0 - 1e-4).map(|c| {
+        image::Rgba([
+            (c[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+            (c[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+            (c[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+            255,
+        ])
+    });
+
     for py in start_y..end_y {
+        let in_inner_y = py >= inner_y0 && py < inner_y1;
         let dy = (py as f32 + 0.5 - cy).abs() - (hy - r);
         for px in start_x..end_x {
-            let dx = (px as f32 + 0.5 - cx).abs() - (hx - r);
-            let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
-            let outer_cov = 1.0 - smoothstep(-0.5, 0.5, dist);
-            if outer_cov <= 0.0 {
-                continue;
-            }
+            let (src_r_pm, src_g_pm, src_b_pm, src_a) =
+                if in_inner_y && px >= inner_x0 && px < inner_x1 {
+                    if let Some(rgba) = opaque_fill_rgba {
+                        dest.put_pixel(px as u32, py as u32, rgba);
+                        continue;
+                    }
+                    if f_pm[3] <= 0.0 {
+                        continue;
+                    }
+                    (f_pm[0], f_pm[1], f_pm[2], f_pm[3])
+                } else {
+                    let dx = (px as f32 + 0.5 - cx).abs() - (hx - r);
+                    let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+                    let outer_cov = 1.0 - smoothstep(-0.5, 0.5, dist);
+                    if outer_cov <= 0.0 {
+                        continue;
+                    }
 
-            let border_frac = if border.is_some() && bw > 0.0 {
-                smoothstep(-0.5, 0.5, dist + bw)
-            } else {
-                0.0
-            };
+                    let border_frac = if border.is_some() && bw > 0.0 {
+                        smoothstep(-0.5, 0.5, dist + bw)
+                    } else {
+                        0.0
+                    };
 
-            let src_r_pm =
-                (f_pm[0] * (1.0 - border_frac) + b_over_f_pm[0] * border_frac) * outer_cov;
-            let src_g_pm =
-                (f_pm[1] * (1.0 - border_frac) + b_over_f_pm[1] * border_frac) * outer_cov;
-            let src_b_pm =
-                (f_pm[2] * (1.0 - border_frac) + b_over_f_pm[2] * border_frac) * outer_cov;
-            let src_a = (f_pm[3] * (1.0 - border_frac) + b_over_f_pm[3] * border_frac) * outer_cov;
-
-            if src_a <= 0.0 {
-                continue;
-            }
+                    let r_pm =
+                        (f_pm[0] * (1.0 - border_frac) + b_over_f_pm[0] * border_frac) * outer_cov;
+                    let g_pm =
+                        (f_pm[1] * (1.0 - border_frac) + b_over_f_pm[1] * border_frac) * outer_cov;
+                    let b_pm =
+                        (f_pm[2] * (1.0 - border_frac) + b_over_f_pm[2] * border_frac) * outer_cov;
+                    let a =
+                        (f_pm[3] * (1.0 - border_frac) + b_over_f_pm[3] * border_frac) * outer_cov;
+                    if a <= 0.0 {
+                        continue;
+                    }
+                    (r_pm, g_pm, b_pm, a)
+                };
 
             let existing = dest.get_pixel(px as u32, py as u32);
             let dr = existing[0] as f32 / 255.0;
@@ -1061,12 +1102,22 @@ fn rasterize_rounded_box(dest: &mut image::RgbaImage, frame: Rect, style: &BoxSt
     }
 }
 
-fn rasterize_glyph(
+fn render_glyph_image(
     gid: u16,
+    scaler: &mut swash::scale::Scaler,
+) -> Option<swash::scale::image::Image> {
+    swash::scale::Render::new(&[
+        swash::scale::Source::ColorOutline(0),
+        swash::scale::Source::Outline,
+    ])
+    .render(scaler, gid)
+}
+
+fn blit_glyph_image(
+    g_img: &swash::scale::image::Image,
     xform: GlyphTransform,
     color: &[f32; 4],
     force_solid_color: bool,
-    scaler: &mut swash::scale::Scaler,
     dest: &mut image::RgbaImage,
 ) {
     let GlyphTransform {
@@ -1079,181 +1130,174 @@ fn rasterize_glyph(
         sy,
         rot,
     } = xform;
-    let render_img = swash::scale::Render::new(&[
-        swash::scale::Source::ColorOutline(0),
-        swash::scale::Source::Outline,
-    ])
-    .render(scaler, gid);
 
-    if let Some(g_img) = render_img {
-        let gx = pen_x + g_img.placement.left as f32;
-        let gy = line_y - g_img.placement.top as f32;
+    let gx = pen_x + g_img.placement.left as f32;
+    let gy = line_y - g_img.placement.top as f32;
 
-        let gw = g_img.placement.width as f32;
-        let gh = g_img.placement.height as f32;
+    let gw = g_img.placement.width as f32;
+    let gh = g_img.placement.height as f32;
 
-        if gw > 0.0 && gh > 0.0 {
-            let glyph_cx = gx + gw * 0.5;
-            let glyph_cy = gy + gh * 0.5;
+    if gw > 0.0 && gh > 0.0 {
+        let glyph_cx = gx + gw * 0.5;
+        let glyph_cy = gy + gh * 0.5;
 
-            let cx_prime = glyph_cx + dx;
-            let cy_prime = glyph_cy + dy;
+        let cx_prime = glyph_cx + dx;
+        let cy_prime = glyph_cy + dy;
 
-            // Bounding box of the transformed glyph
-            let corners = [(gx, gy), (gx + gw, gy), (gx, gy + gh), (gx + gw, gy + gh)];
+        // Bounding box of the transformed glyph
+        let corners = [(gx, gy), (gx + gw, gy), (gx, gy + gh), (gx + gw, gy + gh)];
 
-            let mut tx_min = f32::MAX;
-            let mut tx_max = f32::MIN;
-            let mut ty_min = f32::MAX;
-            let mut ty_max = f32::MIN;
+        let mut tx_min = f32::MAX;
+        let mut tx_max = f32::MIN;
+        let mut ty_min = f32::MAX;
+        let mut ty_max = f32::MIN;
 
-            let rad = rot.to_radians();
-            let cos_theta = rad.cos();
-            let sin_theta = rad.sin();
+        let rad = rot.to_radians();
+        let cos_theta = rad.cos();
+        let sin_theta = rad.sin();
 
-            for &(x, y) in &corners {
-                let rx = x - glyph_cx;
-                let ry = y - glyph_cy;
-                let sx_val = rx * sx;
-                let sy_val = ry * sy;
-                let rot_x = sx_val * cos_theta - sy_val * sin_theta;
-                let rot_y = sx_val * sin_theta + sy_val * cos_theta;
-                let tx = rot_x + cx_prime;
-                let ty = rot_y + cy_prime;
+        for &(x, y) in &corners {
+            let rx = x - glyph_cx;
+            let ry = y - glyph_cy;
+            let sx_val = rx * sx;
+            let sy_val = ry * sy;
+            let rot_x = sx_val * cos_theta - sy_val * sin_theta;
+            let rot_y = sx_val * sin_theta + sy_val * cos_theta;
+            let tx = rot_x + cx_prime;
+            let ty = rot_y + cy_prime;
 
-                if tx < tx_min {
-                    tx_min = tx;
-                }
-                if tx > tx_max {
-                    tx_max = tx;
-                }
-                if ty < ty_min {
-                    ty_min = ty;
-                }
-                if ty > ty_max {
-                    ty_max = ty;
-                }
+            if tx < tx_min {
+                tx_min = tx;
             }
+            if tx > tx_max {
+                tx_max = tx;
+            }
+            if ty < ty_min {
+                ty_min = ty;
+            }
+            if ty > ty_max {
+                ty_max = ty;
+            }
+        }
 
-            let dest_w = dest.width() as i32;
-            let dest_h = dest.height() as i32;
+        let dest_w = dest.width() as i32;
+        let dest_h = dest.height() as i32;
 
-            let start_x = (tx_min.floor() as i32).clamp(0, dest_w);
-            let end_x = (tx_max.ceil() as i32).clamp(0, dest_w);
-            let start_y = (ty_min.floor() as i32).clamp(0, dest_h);
-            let end_y = (ty_max.ceil() as i32).clamp(0, dest_h);
+        let start_x = (tx_min.floor() as i32).clamp(0, dest_w);
+        let end_x = (tx_max.ceil() as i32).clamp(0, dest_w);
+        let start_y = (ty_min.floor() as i32).clamp(0, dest_h);
+        let end_y = (ty_max.ceil() as i32).clamp(0, dest_h);
 
-            let data = &g_img.data;
-            let expected_mask_len = (gw as i32 * gh as i32) as usize;
-            let is_color = data.len() >= expected_mask_len * 4 && expected_mask_len > 0;
+        let data = &g_img.data;
+        let expected_mask_len = (gw as i32 * gh as i32) as usize;
+        let is_color = data.len() >= expected_mask_len * 4 && expected_mask_len > 0;
 
-            let cos_neg_theta = rad.cos();
-            let sin_neg_theta = (-rad).sin();
-            let sx_inv = if sx.abs() > 1e-5 { 1.0 / sx } else { 0.0 };
-            let sy_inv = if sy.abs() > 1e-5 { 1.0 / sy } else { 0.0 };
+        let cos_neg_theta = rad.cos();
+        let sin_neg_theta = (-rad).sin();
+        let sx_inv = if sx.abs() > 1e-5 { 1.0 / sx } else { 0.0 };
+        let sy_inv = if sy.abs() > 1e-5 { 1.0 / sy } else { 0.0 };
 
-            for py in start_y..end_y {
-                for px in start_x..end_x {
-                    let rx = px as f32 + 0.5 - cx_prime;
-                    let ry = py as f32 + 0.5 - cy_prime;
+        for py in start_y..end_y {
+            for px in start_x..end_x {
+                let rx = px as f32 + 0.5 - cx_prime;
+                let ry = py as f32 + 0.5 - cy_prime;
 
-                    let rot_x = rx * cos_neg_theta - ry * sin_neg_theta;
-                    let rot_y = rx * sin_neg_theta + ry * cos_neg_theta;
+                let rot_x = rx * cos_neg_theta - ry * sin_neg_theta;
+                let rot_y = rx * sin_neg_theta + ry * cos_neg_theta;
 
-                    let orig_x_rel = rot_x * sx_inv;
-                    let orig_y_rel = rot_y * sy_inv;
+                let orig_x_rel = rot_x * sx_inv;
+                let orig_y_rel = rot_y * sy_inv;
 
-                    let mx = orig_x_rel + gw * 0.5;
-                    let my = orig_y_rel + gh * 0.5;
+                let mx = orig_x_rel + gw * 0.5;
+                let my = orig_y_rel + gh * 0.5;
 
-                    if mx >= 0.0 && mx < gw && my >= 0.0 && my < gh {
-                        let x_floor = mx.floor();
-                        let y_floor = my.floor();
-                        let x_fract = mx - x_floor;
-                        let y_fract = my - y_floor;
+                if mx >= 0.0 && mx < gw && my >= 0.0 && my < gh {
+                    let x_floor = mx.floor();
+                    let y_floor = my.floor();
+                    let x_fract = mx - x_floor;
+                    let y_fract = my - y_floor;
 
-                        let x0 = (x_floor as i32).clamp(0, gw as i32 - 1) as usize;
-                        let x1 = ((x_floor + 1.0) as i32).clamp(0, gw as i32 - 1) as usize;
-                        let y0 = (y_floor as i32).clamp(0, gh as i32 - 1) as usize;
-                        let y1 = ((y_floor + 1.0) as i32).clamp(0, gh as i32 - 1) as usize;
+                    let x0 = (x_floor as i32).clamp(0, gw as i32 - 1) as usize;
+                    let x1 = ((x_floor + 1.0) as i32).clamp(0, gw as i32 - 1) as usize;
+                    let y0 = (y_floor as i32).clamp(0, gh as i32 - 1) as usize;
+                    let y1 = ((y_floor + 1.0) as i32).clamp(0, gh as i32 - 1) as usize;
 
-                        let (src_r, src_g, src_b, src_a) = if is_color {
-                            let get_color_pixel = |x: usize, y: usize| -> (f32, f32, f32, f32) {
-                                let base = (y * gw as usize + x) * 4;
-                                (
-                                    data[base] as f32 / 255.0,
-                                    data[base + 1] as f32 / 255.0,
-                                    data[base + 2] as f32 / 255.0,
-                                    data[base + 3] as f32 / 255.0,
-                                )
-                            };
-                            let p00 = get_color_pixel(x0, y0);
-                            let p10 = get_color_pixel(x1, y0);
-                            let p01 = get_color_pixel(x0, y1);
-                            let p11 = get_color_pixel(x1, y1);
-
-                            let r0 = p00.0 * (1.0 - x_fract) + p10.0 * x_fract;
-                            let r1 = p01.0 * (1.0 - x_fract) + p11.0 * x_fract;
-                            let r = r0 * (1.0 - y_fract) + r1 * y_fract;
-
-                            let g0 = p00.1 * (1.0 - x_fract) + p10.1 * x_fract;
-                            let g1 = p01.1 * (1.0 - x_fract) + p11.1 * x_fract;
-                            let g = g0 * (1.0 - y_fract) + g1 * y_fract;
-
-                            let b0 = p00.2 * (1.0 - x_fract) + p10.2 * x_fract;
-                            let b1 = p01.2 * (1.0 - x_fract) + p11.2 * x_fract;
-                            let b = b0 * (1.0 - y_fract) + b1 * y_fract;
-
-                            let a0 = p00.3 * (1.0 - x_fract) + p10.3 * x_fract;
-                            let a1 = p01.3 * (1.0 - x_fract) + p11.3 * x_fract;
-                            let a = a0 * (1.0 - y_fract) + a1 * y_fract;
-
-                            if force_solid_color {
-                                (color[0], color[1], color[2], a * alpha)
-                            } else {
-                                (r, g, b, a * alpha)
-                            }
-                        } else {
-                            let v00 = data[y0 * gw as usize + x0] as f32;
-                            let v10 = data[y0 * gw as usize + x1] as f32;
-                            let v01 = data[y1 * gw as usize + x0] as f32;
-                            let v11 = data[y1 * gw as usize + x1] as f32;
-
-                            let v0 = v00 * (1.0 - x_fract) + v10 * x_fract;
-                            let v1 = v01 * (1.0 - x_fract) + v11 * x_fract;
-                            let mask_val = v0 * (1.0 - y_fract) + v1 * y_fract;
-
-                            let a = mask_val / 255.0 * alpha;
-                            (color[0], color[1], color[2], a)
+                    let (src_r, src_g, src_b, src_a) = if is_color {
+                        let get_color_pixel = |x: usize, y: usize| -> (f32, f32, f32, f32) {
+                            let base = (y * gw as usize + x) * 4;
+                            (
+                                data[base] as f32 / 255.0,
+                                data[base + 1] as f32 / 255.0,
+                                data[base + 2] as f32 / 255.0,
+                                data[base + 3] as f32 / 255.0,
+                            )
                         };
+                        let p00 = get_color_pixel(x0, y0);
+                        let p10 = get_color_pixel(x1, y0);
+                        let p01 = get_color_pixel(x0, y1);
+                        let p11 = get_color_pixel(x1, y1);
 
-                        if src_a <= 0.0 {
-                            continue;
+                        let r0 = p00.0 * (1.0 - x_fract) + p10.0 * x_fract;
+                        let r1 = p01.0 * (1.0 - x_fract) + p11.0 * x_fract;
+                        let r = r0 * (1.0 - y_fract) + r1 * y_fract;
+
+                        let g0 = p00.1 * (1.0 - x_fract) + p10.1 * x_fract;
+                        let g1 = p01.1 * (1.0 - x_fract) + p11.1 * x_fract;
+                        let g = g0 * (1.0 - y_fract) + g1 * y_fract;
+
+                        let b0 = p00.2 * (1.0 - x_fract) + p10.2 * x_fract;
+                        let b1 = p01.2 * (1.0 - x_fract) + p11.2 * x_fract;
+                        let b = b0 * (1.0 - y_fract) + b1 * y_fract;
+
+                        let a0 = p00.3 * (1.0 - x_fract) + p10.3 * x_fract;
+                        let a1 = p01.3 * (1.0 - x_fract) + p11.3 * x_fract;
+                        let a = a0 * (1.0 - y_fract) + a1 * y_fract;
+
+                        if force_solid_color {
+                            (color[0], color[1], color[2], a * alpha)
+                        } else {
+                            (r, g, b, a * alpha)
                         }
+                    } else {
+                        let v00 = data[y0 * gw as usize + x0] as f32;
+                        let v10 = data[y0 * gw as usize + x1] as f32;
+                        let v01 = data[y1 * gw as usize + x0] as f32;
+                        let v11 = data[y1 * gw as usize + x1] as f32;
 
-                        let existing_pixel = dest.get_pixel(px as u32, py as u32);
-                        let dr = existing_pixel[0] as f32 / 255.0;
-                        let dg = existing_pixel[1] as f32 / 255.0;
-                        let db = existing_pixel[2] as f32 / 255.0;
-                        let da = existing_pixel[3] as f32 / 255.0;
+                        let v0 = v00 * (1.0 - x_fract) + v10 * x_fract;
+                        let v1 = v01 * (1.0 - x_fract) + v11 * x_fract;
+                        let mask_val = v0 * (1.0 - y_fract) + v1 * y_fract;
 
-                        let out_a = src_a + da * (1.0 - src_a);
-                        if out_a > 0.0 {
-                            let out_r = (src_r * src_a + dr * da * (1.0 - src_a)) / out_a;
-                            let out_g = (src_g * src_a + dg * da * (1.0 - src_a)) / out_a;
-                            let out_b = (src_b * src_a + db * da * (1.0 - src_a)) / out_a;
+                        let a = mask_val / 255.0 * alpha;
+                        (color[0], color[1], color[2], a)
+                    };
 
-                            dest.put_pixel(
-                                px as u32,
-                                py as u32,
-                                image::Rgba([
-                                    (out_r * 255.0).round().clamp(0.0, 255.0) as u8,
-                                    (out_g * 255.0).round().clamp(0.0, 255.0) as u8,
-                                    (out_b * 255.0).round().clamp(0.0, 255.0) as u8,
-                                    (out_a * 255.0).round().clamp(0.0, 255.0) as u8,
-                                ]),
-                            );
-                        }
+                    if src_a <= 0.0 {
+                        continue;
+                    }
+
+                    let existing_pixel = dest.get_pixel(px as u32, py as u32);
+                    let dr = existing_pixel[0] as f32 / 255.0;
+                    let dg = existing_pixel[1] as f32 / 255.0;
+                    let db = existing_pixel[2] as f32 / 255.0;
+                    let da = existing_pixel[3] as f32 / 255.0;
+
+                    let out_a = src_a + da * (1.0 - src_a);
+                    if out_a > 0.0 {
+                        let out_r = (src_r * src_a + dr * da * (1.0 - src_a)) / out_a;
+                        let out_g = (src_g * src_a + dg * da * (1.0 - src_a)) / out_a;
+                        let out_b = (src_b * src_a + db * da * (1.0 - src_a)) / out_a;
+
+                        dest.put_pixel(
+                            px as u32,
+                            py as u32,
+                            image::Rgba([
+                                (out_r * 255.0).round().clamp(0.0, 255.0) as u8,
+                                (out_g * 255.0).round().clamp(0.0, 255.0) as u8,
+                                (out_b * 255.0).round().clamp(0.0, 255.0) as u8,
+                                (out_a * 255.0).round().clamp(0.0, 255.0) as u8,
+                            ]),
+                        );
                     }
                 }
             }

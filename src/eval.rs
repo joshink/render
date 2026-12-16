@@ -87,12 +87,15 @@ pub fn apply_named_easing(t: f32, easing: &str) -> f32 {
         .strip_prefix("cubic-bezier(")
         .and_then(|s| s.strip_suffix(')'))
     {
-        let nums: Vec<f32> = inner
-            .split(',')
-            .filter_map(|p| p.trim().parse::<f32>().ok())
-            .collect();
-        if nums.len() == 4 {
-            return cubic_bezier_ease(t, nums[0], nums[1], nums[2], nums[3]);
+        let parts: Vec<&str> = inner.split(',').collect();
+        if parts.len() == 4 {
+            let parsed: Option<Vec<f32>> = parts
+                .iter()
+                .map(|p| p.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
+                .collect();
+            if let Some(nums) = parsed {
+                return cubic_bezier_ease(t, nums[0], nums[1], nums[2], nums[3]);
+            }
         }
     }
     match lower.as_str() {
@@ -700,6 +703,20 @@ mod tests {
             approx(v_css, expected) && v_css > 7.5,
             "ease-out cubic-bezier string should match numeric bezier (got {v_css}, expected {expected})"
         );
+
+        // Malformed or non-finite cubic-bezier strings must fall back to linear.
+        assert!(approx(
+            apply_named_easing(0.25, "cubic-bezier(0.2, bad, 0.5, 0.8, 1.0)"),
+            0.25
+        ));
+        assert!(approx(
+            apply_named_easing(0.25, "cubic-bezier(NaN, 0.0, 1.0, 1.0)"),
+            0.25
+        ));
+        assert!(approx(
+            apply_named_easing(0.25, "cubic-bezier(0.2, 0.4, 0.6)"),
+            0.25
+        ));
     }
 
     #[test]
