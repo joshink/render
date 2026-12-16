@@ -14,6 +14,16 @@
 
 use std::path::Path;
 
+/// Maximum 3D LUT cube side length supported by the horizontal strip atlas
+/// (`size * size` wide × `size` tall). WebGPU guarantees 2D textures up to
+/// 8192 px, and `90² = 8100 ≤ 8192` covers all standard 3D LUT sizes (17, 33,
+/// 64, 65) as well as level-8 HALD CLUTs (size 64).
+const MAX_LUT_3D_SIZE: usize = 90;
+
+/// Target cube resolution when resampling a high-resolution 1D `.cube` LUT
+/// (commonly 256–4096 entries) into a 3D strip atlas.
+const RESAMPLED_1D_LUT_SIZE: usize = 65;
+
 /// A parsed 3D LUT: `size³` RGB entries indexed `r + g*size + b*size*size`.
 struct Lut3d {
     size: usize,
@@ -99,11 +109,18 @@ fn parse_cube(text: &str) -> Result<Lut3d, String> {
     }
 
     if let Some(n) = size_3d {
-        if rows.len() != n * n * n {
+        if !(2..=MAX_LUT_3D_SIZE).contains(&n) {
+            return Err(format!(
+                "LUT_3D_SIZE {} out of supported range 2..={}",
+                n, MAX_LUT_3D_SIZE
+            ));
+        }
+        let expected = n * n * n;
+        if rows.len() != expected {
             return Err(format!(
                 "LUT_3D_SIZE {} expects {} rows, found {}",
                 n,
-                n * n * n,
+                expected,
                 rows.len()
             ));
         }
@@ -117,6 +134,9 @@ fn parse_cube(text: &str) -> Result<Lut3d, String> {
     }
 
     if let Some(n) = size_1d {
+        if n < 2 {
+            return Err(format!("LUT_1D_SIZE {} must be at least 2", n));
+        }
         if rows.len() != n {
             return Err(format!(
                 "LUT_1D_SIZE {} expects {} rows, found {}",
@@ -125,19 +145,40 @@ fn parse_cube(text: &str) -> Result<Lut3d, String> {
                 rows.len()
             ));
         }
+        // High-resolution 1D LUTs (e.g. 1024 or 4096 entries) cannot be
+        // expanded verbatim into an N³ cube (1024³ would exceed RAM and GPU
+        // texture limits). Resample the 1D curve onto a 65-point grid first.
+        let (cube_size, sampled_rows): (usize, Vec<[f32; 3]>) = if n <= RESAMPLED_1D_LUT_SIZE {
+            (n, rows)
+        } else {
+            let sampled = (0..RESAMPLED_1D_LUT_SIZE)
+                .map(|i| {
+                    let pos = (i as f32) / ((RESAMPLED_1D_LUT_SIZE - 1) as f32) * ((n - 1) as f32);
+                    let lo = (pos.floor() as usize).min(n - 1);
+                    let hi = (lo + 1).min(n - 1);
+                    let frac = pos - lo as f32;
+                    [
+                        rows[lo][0] + (rows[hi][0] - rows[lo][0]) * frac,
+                        rows[lo][1] + (rows[hi][1] - rows[lo][1]) * frac,
+                        rows[lo][2] + (rows[hi][2] - rows[lo][2]) * frac,
+                    ]
+                })
+                .collect();
+            (RESAMPLED_1D_LUT_SIZE, sampled)
+        };
         // Expand the per-channel curve into a full 3D grid: each output channel
         // is looked up independently against the same 1D table.
-        let mut data = Vec::with_capacity(n * n * n * 3);
-        for b in 0..n {
-            for g in 0..n {
-                for r in 0..n {
-                    data.push(rows[r][0]);
-                    data.push(rows[g][1]);
-                    data.push(rows[b][2]);
+        let mut data = Vec::with_capacity(cube_size * cube_size * cube_size * 3);
+        for b in 0..cube_size {
+            for g in 0..cube_size {
+                for r in 0..cube_size {
+                    data.push(sampled_rows[r][0]);
+                    data.push(sampled_rows[g][1]);
+                    data.push(sampled_rows[b][2]);
                 }
             }
         }
-        return Ok(Lut3d { size: n, data });
+        return Ok(Lut3d { size: cube_size, data });
     }
 
     Err("missing LUT_3D_SIZE / LUT_1D_SIZE directive".to_string())
@@ -148,12 +189,13 @@ fn parse_cube(text: &str) -> Result<Lut3d, String> {
 fn parse_hald(img: &image::RgbaImage) -> Result<Lut3d, String> {
     let total = (img.width() as usize) * (img.height() as usize);
     let size = (total as f64).cbrt().round() as usize;
-    if size < 2 || size * size * size != total {
+    if size < 2 || size > MAX_LUT_3D_SIZE || size.checked_mul(size).and_then(|s| s.checked_mul(size)) != Some(total) {
         return Err(format!(
-            "image {}x{} ({} px) is not a cubic HALD CLUT",
+            "image {}x{} ({} px) is not a supported cubic HALD CLUT (cube size must be 2..={})",
             img.width(),
             img.height(),
-            total
+            total,
+            MAX_LUT_3D_SIZE
         ));
     }
     let w = img.width();
@@ -265,5 +307,27 @@ LUT_3D_SIZE 2
     #[test]
     fn cube_size_mismatch_errors() {
         assert!(parse_cube("LUT_3D_SIZE 2\n0 0 0\n").is_err());
+    }
+
+    #[test]
+    fn cube_3d_rejects_oversized_or_degenerate_cube() {
+        assert!(parse_cube("LUT_3D_SIZE 1\n0 0 0\n").is_err());
+        assert!(parse_cube("LUT_3D_SIZE 128\n").is_err());
+    }
+
+    #[test]
+    fn cube_1d_large_table_resamples_without_oom() {
+        // 1024-entry 1D invert curve (common Adobe .cube size).
+        let mut text = String::from("LUT_1D_SIZE 1024\n");
+        for i in 0..1024 {
+            let v = 1.0 - (i as f32 / 1023.0);
+            text.push_str(&format!("{v:.6} {v:.6} {v:.6}\n"));
+        }
+        let lut = parse_cube(&text).unwrap();
+        assert_eq!(lut.size, RESAMPLED_1D_LUT_SIZE);
+        let black_out = lut.get(0, 0, 0);
+        let white_out = lut.get(lut.size - 1, lut.size - 1, lut.size - 1);
+        assert!((black_out[0] - 1.0).abs() < 1e-4);
+        assert!(white_out[0].abs() < 1e-4);
     }
 }

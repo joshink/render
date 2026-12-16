@@ -326,6 +326,13 @@ pub struct RenderContext {
     /// Transition scratch texture (see struct-level docs) — not part of the
     /// main ping-pong pair.
     pub texture_d: wgpu::Texture,
+    /// Clip-effect isolation scratch texture A: when a media/solid/text clip
+    /// carries per-clip `effects`, the clip is rendered onto transparent black
+    /// here, effects ping-pong between `clip_scratch_a`/`clip_scratch_b`, and
+    /// the result is then blended onto the main canvas.
+    pub clip_scratch_a: wgpu::Texture,
+    /// Clip-effect isolation scratch texture B (paired with `clip_scratch_a`).
+    pub clip_scratch_b: wgpu::Texture,
     /// Feedback texture A — temporal state for effects like flow.
     pub feedback_texture_a: wgpu::Texture,
     /// Feedback texture B — temporal state for effects like flow.
@@ -351,6 +358,14 @@ pub struct RenderContext {
 
 
 impl RenderContext {
+    /// Renders a media, solid, or text clip onto `(input, output)`.
+    ///
+    /// When the clip has no `effects`, it composites directly onto `input`.
+    /// When it has `effects` (including presets), the clip is first rendered
+    /// onto an isolated transparent scratch texture (`clip_scratch_a`), its
+    /// expanded effects are dispatched in order between `clip_scratch_a` and
+    /// `clip_scratch_b`, and the effected result is composited onto `input`
+    /// with the clip's opacity and blend mode.
     fn render_clip_to_texture<'a>(
         &self,
         clip: &Clip,
@@ -360,25 +375,54 @@ impl RenderContext {
         input: &mut &'a wgpu::Texture,
         output: &mut &'a wgpu::Texture,
     ) -> Result<(), String> {
+        let expanded_effects = spec.expand_effects(
+            &clip.effects,
+            clip_time,
+            clip.duration,
+            spec.composition.width,
+            spec.composition.height,
+            0,
+        );
+
+        if expanded_effects.is_empty() {
+            match clip.clip_type {
+                ClipType::Media | ClipType::Solid => {
+                    self.composite_media_clip(clip, clip_time, spec, input, output, false);
+                }
+                ClipType::Text => {
+                    self.composite_text_clip(clip, clip_time, spec, input, output, false);
+                }
+                ClipType::Effect => {}
+            }
+            return Ok(());
+        }
+
+        let mut clip_in = &self.clip_scratch_a;
+        let mut clip_out = &self.clip_scratch_b;
+        self.clear_canvas(clip_in);
+
         match clip.clip_type {
             ClipType::Media | ClipType::Solid => {
-                self.composite_media_clip(clip, clip_time, spec, input, output);
+                self.composite_media_clip(clip, clip_time, spec, &mut clip_in, &mut clip_out, true);
             }
             ClipType::Text => {
-                self.composite_text_clip(clip, clip_time, spec, input, output);
+                self.composite_text_clip(clip, clip_time, spec, &mut clip_in, &mut clip_out, true);
             }
-            _ => {}
+            ClipType::Effect => return Ok(()),
         }
-        let expanded_effects = spec.expand_effects(&clip.effects, clip_time, clip.duration, spec.composition.width, spec.composition.height, 0);
+
         self.dispatch_expanded_effects(
             &expanded_effects,
             time,
             clip_time,
             clip.duration,
             spec,
-            input,
-            output,
-        )
+            &mut clip_in,
+            &mut clip_out,
+        )?;
+
+        self.composite_full_frame_layer(clip, clip_time, spec, clip_in, input, output);
+        Ok(())
     }
     /// Renders a single frame, deriving the timeline from `spec` on the fly.
     ///
@@ -477,17 +521,15 @@ impl RenderContext {
                 }
             } else if let Some((clip, clip_time)) = active_clip_info {
                 match clip.clip_type {
-                    ClipType::Media | ClipType::Solid => {
-                        self.composite_media_clip(
-                            clip, clip_time, spec,
-                            &mut current_input, &mut current_output,
-                        );
-                    }
-                    ClipType::Text => {
-                        self.composite_text_clip(
-                            clip, clip_time, spec,
-                            &mut current_input, &mut current_output,
-                        );
+                    ClipType::Media | ClipType::Solid | ClipType::Text => {
+                        self.render_clip_to_texture(
+                            clip,
+                            clip_time,
+                            spec,
+                            time,
+                            &mut current_input,
+                            &mut current_output,
+                        )?;
                     }
                     ClipType::Effect => {
                         let expanded_effects = if let Some(ref shader_id) = clip.shader {
@@ -561,12 +603,10 @@ impl RenderContext {
 
     /// Composites a media or solid-colour clip onto the current canvas.
     ///
-    /// Evaluates the clip's animated transform (position, scale, rotation,
-    /// opacity), resolves blend mode and built-in per-clip effects (grayscale,
-    /// brightness), uploads compositor uniforms, creates a bind group for
-    /// the compositor compute pipeline, and dispatches. After dispatch the
-    /// ping-pong textures are swapped so the composited result becomes the
-    /// new input for subsequent passes.
+    /// When `isolate_for_effects` is `true`, opacity and blend mode are forced
+    /// to `(1.0, Normal)` so downstream per-clip effect shaders operate on the
+    /// full-strength clip pixels before the final blend pass applies the clip's
+    /// opacity and blend mode.
     fn composite_media_clip<'a>(
         &self,
         clip: &Clip,
@@ -574,8 +614,13 @@ impl RenderContext {
         spec: &RenderSpec,
         current_input: &mut &'a wgpu::Texture,
         current_output: &mut &'a wgpu::Texture,
+        isolate_for_effects: bool,
     ) {
         let mut comp_params = clip.eval_compositor_params(clip_time, spec);
+        if isolate_for_effects {
+            comp_params.opacity = 1.0;
+            comp_params.blend_mode = 0;
+        }
 
         let media_texture_ref = clip.asset.as_ref()
             .and_then(|asset_id| self.gpu_textures.get(asset_id))
@@ -667,6 +712,81 @@ impl RenderContext {
         std::mem::swap(current_input, current_output);
     }
 
+    /// Composites a full-canvas layer texture (such as an isolated clip after
+    /// per-clip effects have run) onto `(current_input, current_output)` at
+    /// 1:1 placement, applying the clip's opacity and blend mode.
+    fn composite_full_frame_layer<'a>(
+        &self,
+        clip: &Clip,
+        clip_time: f32,
+        spec: &RenderSpec,
+        layer_texture: &wgpu::Texture,
+        current_input: &mut &'a wgpu::Texture,
+        current_output: &mut &'a wgpu::Texture,
+    ) {
+        let opacity = clip.eval_opacity(clip_time, spec.composition.width, spec.composition.height);
+        let blend_mode = clip.blend_mode.as_ref().map(|b| b.as_u32()).unwrap_or(0);
+        let comp_params = crate::config::CompositorParams {
+            position: [
+                spec.composition.width as f32 * 0.5,
+                spec.composition.height as f32 * 0.5,
+            ],
+            scale: [1.0, 1.0],
+            rotation: 0.0,
+            opacity,
+            clip_type: 0,
+            blend_mode,
+            grayscale: 0,
+            brightness: 1.0,
+            _padding: [0, 0],
+            solid_color: [0.0, 0.0, 0.0, 1.0],
+        };
+
+        self.queue.write_buffer(
+            &self.compositor_params_buffer,
+            0,
+            bytemuck::bytes_of(&comp_params),
+        );
+
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Compositor Bind Group (Effected Clip)"),
+            layout: &self.compositor_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&create_default_view(current_input)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&create_default_view(layer_texture)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&create_default_view(current_output)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.compositor_params_buffer.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Compositor Dispatch (Effected Clip)"),
+        });
+        {
+            let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Compositor Compute Pass (Effected Clip)"),
+                timestamp_writes: None,
+            });
+            compute_pass.set_pipeline(&self.compositor_pipeline);
+            compute_pass.set_bind_group(0, &bind_group, &[]);
+            compute_pass.dispatch_workgroups(self.workgroups_x, self.workgroups_y, 1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+        std::mem::swap(current_input, current_output);
+    }
+
     /// Composites a text overlay layout clip.
     fn composite_text_clip<'a>(
         &self,
@@ -675,6 +795,7 @@ impl RenderContext {
         spec: &RenderSpec,
         current_input: &mut &'a wgpu::Texture,
         current_output: &mut &'a wgpu::Texture,
+        isolate_for_effects: bool,
     ) {
         if let Some(ref text_params) = clip.text_params {
             let root_node = if let Some(ref kind) = text_params.kind {
@@ -748,7 +869,11 @@ impl RenderContext {
             );
 
             let media_texture_view = create_default_view(&self.text_scratch_texture);
-            let comp_params = clip.eval_compositor_params(clip_time, spec);
+            let mut comp_params = clip.eval_compositor_params(clip_time, spec);
+            if isolate_for_effects {
+                comp_params.opacity = 1.0;
+                comp_params.blend_mode = 0;
+            }
 
             self.queue.write_buffer(&self.compositor_params_buffer, 0, bytemuck::bytes_of(&comp_params));
 

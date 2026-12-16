@@ -431,6 +431,8 @@ struct GpuResources {
     texture_b: wgpu::Texture,
     texture_c: wgpu::Texture,
     texture_d: wgpu::Texture,
+    clip_scratch_a: wgpu::Texture,
+    clip_scratch_b: wgpu::Texture,
     feedback_texture_a: wgpu::Texture,
     feedback_texture_b: wgpu::Texture,
     text_scratch_texture: wgpu::Texture,
@@ -475,6 +477,8 @@ fn create_gpu_resources(
     let texture_b = device.create_texture(&texture_desc);
     let texture_c = device.create_texture(&texture_desc);
     let texture_d = device.create_texture(&texture_desc);
+    let clip_scratch_a = device.create_texture(&texture_desc);
+    let clip_scratch_b = device.create_texture(&texture_desc);
     let feedback_texture_a = device.create_texture(&texture_desc);
     let feedback_texture_b = device.create_texture(&texture_desc);
     let text_scratch_texture_desc = wgpu::TextureDescriptor {
@@ -579,6 +583,8 @@ fn create_gpu_resources(
         texture_b,
         texture_c,
         texture_d,
+        clip_scratch_a,
+        clip_scratch_b,
         feedback_texture_a,
         feedback_texture_b,
         transparent_texture,
@@ -1525,6 +1531,8 @@ pub fn render(
         texture_b: gpu_res.texture_b,
         texture_c: gpu_res.texture_c,
         texture_d: gpu_res.texture_d,
+        clip_scratch_a: gpu_res.clip_scratch_a,
+        clip_scratch_b: gpu_res.clip_scratch_b,
         feedback_texture_a: gpu_res.feedback_texture_a,
         feedback_texture_b: gpu_res.feedback_texture_b,
         compositor_params_buffer: gpu_res.compositor_params_buffer,

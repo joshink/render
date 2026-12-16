@@ -58,6 +58,7 @@ pub fn kdl_to_spec_json(src: &str) -> Result<Value, String> {
     let mut audio_tracks: Vec<Value> = Vec::new();
     let mut presets: Vec<Value> = Vec::new();
 
+    let mut visiting: Vec<String> = Vec::new();
     for node in doc.nodes() {
         match node.name().value() {
             "def" => {} // handled above
@@ -76,9 +77,9 @@ pub fn kdl_to_spec_json(src: &str) -> Result<Value, String> {
                 let (id, asset) = build_asset(node)?;
                 assets.insert(id, asset);
             }
-            "track" => tracks.push(build_track(node, &defs)?),
+            "track" => tracks.push(build_track(node, &defs, &mut visiting)?),
             "audio_track" => audio_tracks.push(build_audio_track(node)?),
-            "preset" => presets.push(build_preset(node, &defs)?),
+            "preset" => presets.push(build_preset(node, &defs, &mut visiting)?),
             other => {
                 return Err(format!(
                     "unknown top-level node `{other}` (expected composition, output, \
@@ -216,7 +217,7 @@ fn build_asset(node: &KdlNode) -> Result<(String, Value), String> {
 
 const CLIP_TYPES: [&str; 4] = ["media", "solid", "text", "effect"];
 
-fn build_track(node: &KdlNode, defs: &Defs) -> Result<Value, String> {
+fn build_track(node: &KdlNode, defs: &Defs, visiting: &mut Vec<String>) -> Result<Value, String> {
     let mut m = Map::new();
     let id = first_string_arg(node)
         .ok_or("`track` needs an id")?
@@ -232,7 +233,9 @@ fn build_track(node: &KdlNode, defs: &Defs) -> Result<Value, String> {
         let mut trans_idx = 0;
         for c in children.nodes() {
             if CLIP_TYPES.contains(&c.name().value()) {
-                clips.push(build_clip(c, defs).map_err(|e| format!("track `{id}`: {e}"))?);
+                clips.push(
+                    build_clip(c, defs, visiting).map_err(|e| format!("track `{id}`: {e}"))?,
+                );
             } else {
                 // Any non-clip node is treated as a shader-driven transition,
                 // so transition types stay open-ended.
@@ -311,7 +314,7 @@ fn build_transition(node: &KdlNode, idx: usize) -> Result<Value, String> {
     Ok(Value::Object(m))
 }
 
-fn build_clip(node: &KdlNode, defs: &Defs) -> Result<Value, String> {
+fn build_clip(node: &KdlNode, defs: &Defs, visiting: &mut Vec<String>) -> Result<Value, String> {
     let clip_type = node.name().value().to_string();
     let mut m = Map::new();
 
@@ -332,6 +335,7 @@ fn build_clip(node: &KdlNode, defs: &Defs) -> Result<Value, String> {
 
     let mut params = Map::new();
     let mut color_prop: Option<Value> = None;
+    let mut text_params = Map::new();
     for (k, v) in properties(node) {
         match k {
             "dur" | "duration" => {
@@ -346,6 +350,18 @@ fn build_clip(node: &KdlNode, defs: &Defs) -> Result<Value, String> {
             "color" if clip_type == "solid" => {
                 color_prop = Some(color_to_json(v.value())?);
             }
+            "text" if clip_type == "text" => {
+                text_params.insert("text".into(), value_to_json(v.value()));
+            }
+            "font" if clip_type == "text" => {
+                text_params.insert("font".into(), value_to_json(v.value()));
+            }
+            "size" | "font_size" if clip_type == "text" => {
+                text_params.insert("font_size".into(), dynamic_from_prop(v));
+            }
+            "color" if clip_type == "text" => {
+                text_params.insert("color".into(), color_to_json(v.value())?);
+            }
             _ => {
                 params.insert(k.to_string(), dynamic_from_prop(v));
             }
@@ -356,17 +372,14 @@ fn build_clip(node: &KdlNode, defs: &Defs) -> Result<Value, String> {
         return Err(format!("clip `{id}` is missing a duration"));
     }
 
-    // Text params built from props (simple) and/or children (layout/transitions).
-    let mut text_params = Map::new();
-
     if let Some(children) = node.children() {
         for c in children.nodes() {
             match c.name().value() {
                 "transform" => {
-                    m.insert("transform".into(), build_transform(c, defs)?);
+                    m.insert("transform".into(), build_transform(c, defs, visiting)?);
                 }
                 "fx" | "effects" => {
-                    m.insert("effects".into(), build_effects(c, defs)?);
+                    m.insert("effects".into(), build_effects(c, defs, visiting)?);
                 }
                 "params" => {
                     for p in c.children().map(|d| d.nodes()).unwrap_or(&[]) {
@@ -374,10 +387,10 @@ fn build_clip(node: &KdlNode, defs: &Defs) -> Result<Value, String> {
                     }
                 }
                 "enter" | "entrance" => {
-                    text_params.insert("entrance".into(), build_text_transition(c, defs)?);
+                    text_params.insert("entrance".into(), build_text_transition(c, defs, visiting)?);
                 }
                 "exit" => {
-                    text_params.insert("exit".into(), build_text_transition(c, defs)?);
+                    text_params.insert("exit".into(), build_text_transition(c, defs, visiting)?);
                 }
                 "vstack" | "hstack" | "zstack" => {
                     text_params.insert("kind".into(), Value::String("layout".into()));
@@ -398,28 +411,8 @@ fn build_clip(node: &KdlNode, defs: &Defs) -> Result<Value, String> {
         m.insert("solid_params".into(), serde_json::json!({ "color": color }));
     }
 
-    // Simple-text props live alongside layout detection.
-    if clip_type == "text" {
-        for (k, v) in properties(node) {
-            match k {
-                "text" => {
-                    text_params.insert("text".into(), value_to_json(v.value()));
-                }
-                "font" => {
-                    text_params.insert("font".into(), value_to_json(v.value()));
-                }
-                "size" | "font_size" => {
-                    text_params.insert("font_size".into(), dynamic_from_prop(v));
-                }
-                "color" => {
-                    text_params.insert("color".into(), color_to_json(v.value())?);
-                }
-                _ => {}
-            }
-        }
-        if !text_params.is_empty() {
-            m.insert("text_params".into(), Value::Object(text_params));
-        }
+    if clip_type == "text" && !text_params.is_empty() {
+        m.insert("text_params".into(), Value::Object(text_params));
     }
 
     if !params.is_empty() {
@@ -428,8 +421,8 @@ fn build_clip(node: &KdlNode, defs: &Defs) -> Result<Value, String> {
     Ok(Value::Object(m))
 }
 
-fn build_transform(node: &KdlNode, defs: &Defs) -> Result<Value, String> {
-    if let Some(base) = use_base(node, defs, build_transform)? {
+fn build_transform(node: &KdlNode, defs: &Defs, visiting: &mut Vec<String>) -> Result<Value, String> {
+    if let Some(base) = use_base(node, defs, visiting, build_transform)? {
         return Ok(base);
     }
     let mut m = Map::new();
@@ -448,18 +441,18 @@ fn build_transform(node: &KdlNode, defs: &Defs) -> Result<Value, String> {
     Ok(Value::Object(m))
 }
 
-fn build_effects(node: &KdlNode, defs: &Defs) -> Result<Value, String> {
+fn build_effects(node: &KdlNode, defs: &Defs, visiting: &mut Vec<String>) -> Result<Value, String> {
     let mut effects: Vec<Value> = Vec::new();
     if let Some(children) = node.children() {
         for c in children.nodes() {
-            effects.push(build_effect(c, defs)?);
+            effects.push(build_effect(c, defs, visiting)?);
         }
     }
     Ok(Value::Array(effects))
 }
 
-fn build_effect(node: &KdlNode, defs: &Defs) -> Result<Value, String> {
-    if let Some(base) = use_base(node, defs, build_effect)? {
+fn build_effect(node: &KdlNode, defs: &Defs, visiting: &mut Vec<String>) -> Result<Value, String> {
+    if let Some(base) = use_base(node, defs, visiting, build_effect)? {
         return Ok(base);
     }
     let mut m = Map::new();
@@ -487,8 +480,12 @@ fn build_effect(node: &KdlNode, defs: &Defs) -> Result<Value, String> {
     Ok(Value::Object(m))
 }
 
-fn build_text_transition(node: &KdlNode, defs: &Defs) -> Result<Value, String> {
-    if let Some(base) = use_base(node, defs, build_text_transition)? {
+fn build_text_transition(
+    node: &KdlNode,
+    defs: &Defs,
+    visiting: &mut Vec<String>,
+) -> Result<Value, String> {
+    if let Some(base) = use_base(node, defs, visiting, build_text_transition)? {
         return Ok(base);
     }
     let mut m = Map::new();
@@ -652,7 +649,7 @@ fn build_audio_track(node: &KdlNode) -> Result<Value, String> {
     Ok(Value::Object(m))
 }
 
-fn build_preset(node: &KdlNode, defs: &Defs) -> Result<Value, String> {
+fn build_preset(node: &KdlNode, defs: &Defs, visiting: &mut Vec<String>) -> Result<Value, String> {
     let mut m = Map::new();
     m.insert("name".into(), Value::String(
         first_string_arg(node).ok_or("`preset` needs a name")?.to_string(),
@@ -672,7 +669,7 @@ fn build_preset(node: &KdlNode, defs: &Defs) -> Result<Value, String> {
                 }
                 inputs.push(Value::Object(im));
             } else {
-                filters.push(build_effect(c, defs)?);
+                filters.push(build_effect(c, defs, visiting)?);
             }
         }
     }
@@ -839,27 +836,45 @@ fn hex_to_rgba(s: &str) -> Result<[f64; 4], String> {
 
 type Defs = HashMap<String, KdlNode>;
 
+const MAX_DEF_DEPTH: usize = 16;
+
 /// If `node` carries `use="name"`, build the referenced def in this context and
 /// merge the node's own fields over it. Returns `None` when there is no `use`.
 fn use_base(
     node: &KdlNode,
     defs: &Defs,
-    builder: fn(&KdlNode, &Defs) -> Result<Value, String>,
+    visiting: &mut Vec<String>,
+    builder: fn(&KdlNode, &Defs, &mut Vec<String>) -> Result<Value, String>,
 ) -> Result<Option<Value>, String> {
     let Some(name) = property(node, "use").and_then(|v| v.as_string()) else {
         return Ok(None);
     };
+    if visiting.iter().any(|n| n == name) {
+        return Err(format!(
+            "cyclic `def`/`use` reference detected: {} -> {name}",
+            visiting.join(" -> ")
+        ));
+    }
+    if visiting.len() >= MAX_DEF_DEPTH {
+        return Err(format!(
+            "`def`/`use` nesting exceeded maximum depth of {MAX_DEF_DEPTH} ({} -> {name})",
+            visiting.join(" -> ")
+        ));
+    }
     let def = defs
         .get(name)
         .ok_or_else(|| format!("`use=\"{name}\"` references an undefined `def`"))?;
-    let mut base = builder(def, defs)?;
+    visiting.push(name.to_string());
+    let base_res = builder(def, defs, visiting);
+    visiting.pop();
+    let mut base = base_res?;
     // Build the node's own fields with `use` removed, so the builder doesn't
     // recurse back into `use_base` on the same node.
     let mut stripped = node.clone();
     stripped
         .entries_mut()
         .retain(|e| e.name().map(|n| n.value()) != Some("use"));
-    let overrides = builder(&stripped, defs)?;
+    let overrides = builder(&stripped, defs, visiting)?;
     merge(&mut base, overrides);
     Ok(Some(base))
 }
@@ -1164,5 +1179,42 @@ mod tests {
             track "t" { fade dur=1.0 }
         "##;
         assert!(kdl_to_spec_json(bad).is_err());
+    }
+
+    #[test]
+    fn cyclic_def_use_returns_error_instead_of_stack_overflow() {
+        let src = r##"
+            composition width=100 height=100 fps=30 duration=1.0
+            output "out.mp4"
+            def "a" { enter use="b" }
+            def "b" { enter use="a" }
+            track "t" {
+                text "c" 1.0 {
+                    enter use="a"
+                    vstack { text "hi" }
+                }
+            }
+        "##;
+        let err = kdl_to_spec_json(src).unwrap_err();
+        assert!(err.contains("cyclic `def`/`use`"), "got: {err}");
+    }
+
+    #[test]
+    fn simple_text_props_do_not_leak_into_clip_params() {
+        let src = r##"
+            composition width=800 height=600 fps=30 duration=2.0
+            output "out.png"
+            font "ui" path="Inter.ttf"
+            track "t" {
+                text "title" 2.0 text="Hello" font="ui" size=72 color="#FFFFFF"
+            }
+        "##;
+        let v = transpile(src);
+        let clip = &v["tracks"][0]["clips"][0];
+        assert_eq!(clip["text_params"]["text"], "Hello");
+        assert_eq!(clip["text_params"]["font"], "ui");
+        assert_eq!(clip["text_params"]["font_size"], 72);
+        assert!(clip.get("params").is_none(), "unexpected clip params: {:?}", clip.get("params"));
+        assert_valid(src);
     }
 }

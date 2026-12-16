@@ -728,27 +728,54 @@ impl ResolvedNode {
                             continue;
                         }
 
-                        // Calculate transition progress and parameters for this character
-                        let p = get_character_progress(cur_char_idx, state.word_index, current_line_idx, state);
+                        // Calculate independent entrance and exit progress for this character,
+                        // then compose both transforms so neither snaps at the clip midpoint.
+                        let (p_ent, p_exit) = get_character_progress(
+                            cur_char_idx,
+                            state.word_index,
+                            current_line_idx,
+                            state,
+                        );
 
-                        let active_start_transform = if state.clip_time < state.clip_duration * 0.5 {
-                            state.entrance.and_then(|e| e.start_transform.as_ref())
-                        } else {
-                            state.exit.and_then(|e| e.start_transform.as_ref())
-                        };
+                        let mut dx = 0.0f32;
+                        let mut dy = 0.0f32;
+                        let mut sx = 1.0f32;
+                        let mut sy = 1.0f32;
+                        let mut rot = 0.0f32;
+                        let mut alpha_factor = 1.0f32;
 
-                        let start_pos_offset = active_start_transform.and_then(|t| t.position_offset).unwrap_or([0.0, 0.0]);
-                        let start_scale = evaluate_scale_vec2(&active_start_transform.and_then(|t| t.scale.clone()), [1.0, 1.0]);
-                        let start_rotation = active_start_transform.and_then(|t| t.rotation).unwrap_or(0.0);
-                        let start_opacity = active_start_transform.and_then(|t| t.opacity).unwrap_or(0.0);
+                        if let Some(ent) = state.entrance {
+                            let st = ent.start_transform.as_ref();
+                            let off = st.and_then(|t| t.position_offset).unwrap_or([0.0, 0.0]);
+                            let sc = evaluate_scale_vec2(&st.and_then(|t| t.scale.clone()), [1.0, 1.0]);
+                            let r = st.and_then(|t| t.rotation).unwrap_or(0.0);
+                            let op = st.and_then(|t| t.opacity).unwrap_or(0.0);
 
-                        // Interpolate
-                        let dx = (1.0 - p) * start_pos_offset[0];
-                        let dy = (1.0 - p) * start_pos_offset[1];
-                        let sx = start_scale[0] + p * (1.0 - start_scale[0]);
-                        let sy = start_scale[1] + p * (1.0 - start_scale[1]);
-                        let rot = (1.0 - p) * start_rotation;
-                        let alpha = (start_opacity + p * (1.0 - start_opacity)) * color[3];
+                            let inv = 1.0 - p_ent;
+                            dx += inv * off[0];
+                            dy += inv * off[1];
+                            sx *= sc[0] + p_ent * (1.0 - sc[0]);
+                            sy *= sc[1] + p_ent * (1.0 - sc[1]);
+                            rot += inv * r;
+                            alpha_factor *= op + p_ent * (1.0 - op);
+                        }
+
+                        if let Some(ex) = state.exit {
+                            let st = ex.start_transform.as_ref();
+                            let off = st.and_then(|t| t.position_offset).unwrap_or([0.0, 0.0]);
+                            let sc = evaluate_scale_vec2(&st.and_then(|t| t.scale.clone()), [1.0, 1.0]);
+                            let r = st.and_then(|t| t.rotation).unwrap_or(0.0);
+                            let op = st.and_then(|t| t.opacity).unwrap_or(0.0);
+
+                            dx += p_exit * off[0];
+                            dy += p_exit * off[1];
+                            sx *= 1.0 + p_exit * (sc[0] - 1.0);
+                            sy *= 1.0 + p_exit * (sc[1] - 1.0);
+                            rot += p_exit * r;
+                            alpha_factor *= 1.0 + p_exit * (op - 1.0);
+                        }
+
+                        let alpha = alpha_factor * color[3];
 
                         if alpha <= 0.0 {
                             pen_x += advance;
@@ -1114,9 +1141,10 @@ impl ResolvedNode {
                 }
             }
             ResolvedNodeType::Text { lines, .. } => {
-                let mut in_word = false;
                 for line in lines {
                     *lines_count += 1;
+                    // Reset word boundary per line to match `rasterize_rec`.
+                    let mut in_word = false;
                     for c in line.chars() {
                         if !c.is_whitespace() {
                             *chars += 1;
@@ -1157,13 +1185,17 @@ fn apply_easing(t: f32, easing: &str) -> f32 {
     }
 }
 
+/// Returns `(entrance_progress, exit_progress)` for a single glyph:
+/// - `entrance_progress` ∈ `[0, 1]` (`0` = at entrance `start_transform`, `1` = settled).
+/// - `exit_progress` ∈ `[0, 1]` (`0` = settled, `1` = at exit `start_transform`).
 fn get_character_progress(
     char_index: usize,
     word_index: usize,
     line_index: usize,
     state: &RasterizeState,
-) -> f32 {
-    let mut p = 1.0;
+) -> (f32, f32) {
+    let mut p_ent = 1.0;
+    let mut p_exit = 0.0;
 
     if let Some(ent) = state.entrance {
         // _total is unused here because entrance transitions sequence characters forwards purely from
@@ -1184,7 +1216,7 @@ fn get_character_progress(
         } else {
             (state.clip_time - start_time) / ent.duration.max(0.001)
         };
-        p = apply_easing(p_raw, &ent.easing);
+        p_ent = apply_easing(p_raw, &ent.easing);
     }
 
     if let Some(ex) = state.exit {
@@ -1194,7 +1226,7 @@ fn get_character_progress(
             "line" => (line_index, state.total_lines),
             _ => (char_index, state.total_chars),
         };
-        let m_factor = (total.saturating_sub(1) - idx) as f32;
+        let m_factor = total.saturating_sub(1).saturating_sub(idx) as f32;
         let start_time = (state.clip_duration - ex.duration - m_factor * ex.delay).max(0.0);
         let end_time = start_time + ex.duration.max(0.001);
         let p_raw = if state.clip_time <= start_time {
@@ -1204,10 +1236,192 @@ fn get_character_progress(
         } else {
             (state.clip_time - start_time) / ex.duration.max(0.001)
         };
-        let p_exit = apply_easing(p_raw, &ex.easing);
-        p *= 1.0 - p_exit;
+        p_exit = apply_easing(p_raw, &ex.easing);
     }
 
-    p
+    (p_ent, p_exit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{TextStartTransform, TextTransition};
+    use std::borrow::Cow;
+
+    fn text_node(lines: Vec<&str>) -> ResolvedNode {
+        ResolvedNode {
+            r#type: ResolvedNodeType::Text {
+                font: String::new(),
+                font_size: 24.0,
+                color: [1.0, 1.0, 1.0, 1.0],
+                axes: HashMap::new(),
+                alignment: Alignment::Left,
+                lines: lines.into_iter().map(String::from).collect(),
+                ascent: 20.0,
+                line_height: 28.0,
+                normalized_coords: Vec::new(),
+            },
+            padding: [0.0; 4],
+            frame: Rect::default(),
+            measured_size: Size::default(),
+        }
+    }
+
+    #[test]
+    fn count_text_units_splits_words_across_line_breaks() {
+        let node = text_node(vec!["hello", "world again"]);
+        let (mut chars, mut words, mut lines) = (0, 0, 0);
+        node.count_text_units(&mut chars, &mut words, &mut lines);
+        assert_eq!(lines, 2);
+        assert_eq!(words, 3);
+        assert_eq!(chars, 15);
+    }
+
+    #[test]
+    fn word_exit_progress_does_not_underflow_on_multiline_text() {
+        let exit = TextTransition {
+            transition_type: "fade".to_string(),
+            granularity: Cow::Borrowed("word"),
+            delay: 0.1,
+            duration: 0.3,
+            easing: Cow::Borrowed("linear"),
+            start_transform: Some(TextStartTransform {
+                opacity: Some(0.0),
+                ..Default::default()
+            }),
+        };
+        let fonts = HashMap::new();
+        let state = RasterizeState {
+            font_assets: &fonts,
+            clip_time: 1.8,
+            clip_duration: 2.0,
+            entrance: None,
+            exit: Some(&exit),
+            char_index: 0,
+            word_index: 0,
+            line_index: 0,
+            total_chars: 10,
+            total_words: 2,
+            total_lines: 2,
+        };
+        // Word 0 and word 1 on separate lines must both compute cleanly without underflow.
+        let (ent0, ex0) = get_character_progress(0, 0, 0, &state);
+        let (ent1, ex1) = get_character_progress(5, 1, 1, &state);
+        assert_eq!(ent0, 1.0);
+        assert_eq!(ent1, 1.0);
+        assert!(ex0 > ex1, "first word should exit before last word (ex0={ex0}, ex1={ex1})");
+        // Even an out-of-range word index must not panic.
+        let (_, ex_oob) = get_character_progress(99, 99, 0, &state);
+        assert!((0.0..=1.0).contains(&ex_oob));
+    }
+
+    #[test]
+    fn entrance_only_transition_continues_past_clip_midpoint() {
+        let entrance = TextTransition {
+            transition_type: "rise".to_string(),
+            granularity: Cow::Borrowed("letter"),
+            delay: 0.0,
+            duration: 2.0,
+            easing: Cow::Borrowed("linear"),
+            start_transform: Some(TextStartTransform {
+                position_offset: Some([0.0, 40.0]),
+                opacity: Some(0.0),
+                ..Default::default()
+            }),
+        };
+        let fonts = HashMap::new();
+        // t = 1.5 is past the clip midpoint (1.0) for a 2.0s clip.
+        let state = RasterizeState {
+            font_assets: &fonts,
+            clip_time: 1.5,
+            clip_duration: 2.0,
+            entrance: Some(&entrance),
+            exit: None,
+            char_index: 0,
+            word_index: 0,
+            line_index: 0,
+            total_chars: 1,
+            total_words: 1,
+            total_lines: 1,
+        };
+        let (p_ent, p_exit) = get_character_progress(0, 0, 0, &state);
+        assert!((p_ent - 0.75).abs() < 1e-4);
+        assert_eq!(p_exit, 0.0);
+    }
+
+    #[test]
+    fn vstack_measure_and_arrange_with_flexible_spacer() {
+        let font_assets = HashMap::new();
+        let raw = LayoutNode {
+            r#type: "vstack".to_string(),
+            spacing: Some(serde_json::json!(10.0)),
+            alignment: Some("center".to_string()),
+            padding: Some(serde_json::json!([20.0, 10.0])),
+            size: None,
+            text: None,
+            font: None,
+            font_size: None,
+            color: None,
+            axes: None,
+            children: Some(vec![
+                LayoutNode {
+                    r#type: "spacer".to_string(),
+                    spacing: None,
+                    alignment: None,
+                    padding: None,
+                    size: Some(serde_json::json!(40.0)),
+                    text: None,
+                    font: None,
+                    font_size: None,
+                    color: None,
+                    axes: None,
+                    children: None,
+                },
+                LayoutNode {
+                    r#type: "spacer".to_string(),
+                    spacing: None,
+                    alignment: None,
+                    padding: None,
+                    size: None,
+                    text: None,
+                    font: None,
+                    font_size: None,
+                    color: None,
+                    axes: None,
+                    children: None,
+                },
+                LayoutNode {
+                    r#type: "spacer".to_string(),
+                    spacing: None,
+                    alignment: None,
+                    padding: None,
+                    size: Some(serde_json::json!(60.0)),
+                    text: None,
+                    font: None,
+                    font_size: None,
+                    color: None,
+                    axes: None,
+                    children: None,
+                },
+            ]),
+        };
+
+        let mut resolved = resolve_layout_node(&raw, 0.0, 1.0, 200, 300);
+        let measured = resolved.measure(200.0, 300.0, &font_assets);
+        // Width: max(40, 0, 60) + left/right padding (20) = 80
+        // Height: 40 + 0 + 60 + 2*10 spacing + top/bottom padding (40) = 160
+        assert!((measured.width - 80.0).abs() < 1e-3);
+        assert!((measured.height - 160.0).abs() < 1e-3);
+
+        resolved.arrange(0.0, 0.0, 200.0, 300.0);
+        if let ResolvedNodeType::VStack { children, .. } = &resolved.r#type {
+            // Content height = 300 - 40 = 260; fixed = 40 + 60 + 20 = 120; flex spacer = 140.
+            assert!((children[0].frame.y - 20.0).abs() < 1e-3);
+            assert!((children[1].frame.height - 140.0).abs() < 1e-3);
+            assert!((children[2].frame.y - (20.0 + 40.0 + 10.0 + 140.0 + 10.0)).abs() < 1e-3);
+        } else {
+            panic!("expected VStack");
+        }
+    }
 }
 

@@ -957,7 +957,7 @@ impl RenderSpec {
                         if let Some(ref params) = filter.params {
                             let mut resolved_params = HashMap::new();
                             for (key, val) in params {
-                                let new_val = self.substitute_value(val, &resolved_inputs, clip_time, duration, w, h);
+                                let new_val = self.substitute_value(val, &resolved_inputs);
                                 resolved_params.insert(key.clone(), new_val);
                             }
                             resolved_filter.params = Some(resolved_params);
@@ -981,43 +981,50 @@ impl RenderSpec {
         &self,
         val: &serde_json::Value,
         resolved_inputs: &HashMap<String, serde_json::Value>,
-        clip_time: f32,
-        duration: f32,
-        w: u32,
-        h: u32,
     ) -> serde_json::Value {
         match val {
             serde_json::Value::String(s) => {
-                if s.starts_with('$') {
-                    let name = &s[1..];
+                if let Some(name) = s.strip_prefix('$') {
                     if let Some(resolved) = resolved_inputs.get(name) {
                         return resolved.clone();
                     }
                 }
-                let mut replaced_str = s.clone();
-                for (name, resolved) in resolved_inputs {
-                    let pattern = format!("${}", name);
-                    if replaced_str.contains(&pattern) {
-                        let replacement = match resolved {
-                            serde_json::Value::String(inner_s) => inner_s.clone(),
-                            _ => resolved.to_string(),
-                        };
-                        replaced_str = replaced_str.replace(&pattern, &replacement);
+                // Replace `$name` tokens respecting identifier boundaries so a
+                // short input like `$x` cannot corrupt a longer one like `$x_scale`.
+                let mut out = String::with_capacity(s.len());
+                let mut rest = s.as_str();
+                while let Some(pos) = rest.find('$') {
+                    out.push_str(&rest[..pos]);
+                    let after_dollar = &rest[pos + 1..];
+                    let ident_len = after_dollar
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(after_dollar.len());
+                    let ident = &after_dollar[..ident_len];
+                    if let Some(resolved) = resolved_inputs.get(ident) {
+                        match resolved {
+                            serde_json::Value::String(inner_s) => out.push_str(inner_s),
+                            _ => out.push_str(&resolved.to_string()),
+                        }
+                        rest = &after_dollar[ident_len..];
+                    } else {
+                        out.push('$');
+                        rest = after_dollar;
                     }
                 }
-                serde_json::Value::String(replaced_str)
+                out.push_str(rest);
+                serde_json::Value::String(out)
             }
             serde_json::Value::Object(obj) => {
                 let mut new_obj = serde_json::Map::new();
                 for (k, v) in obj {
-                    new_obj.insert(k.clone(), self.substitute_value(v, resolved_inputs, clip_time, duration, w, h));
+                    new_obj.insert(k.clone(), self.substitute_value(v, resolved_inputs));
                 }
                 serde_json::Value::Object(new_obj)
             }
             serde_json::Value::Array(arr) => {
                 let mut new_arr = Vec::new();
                 for item in arr {
-                    new_arr.push(self.substitute_value(item, resolved_inputs, clip_time, duration, w, h));
+                    new_arr.push(self.substitute_value(item, resolved_inputs));
                 }
                 serde_json::Value::Array(new_arr)
             }
@@ -1205,9 +1212,10 @@ impl Clip {
         let rotation = self.eval_rotation(clip_time, spec.composition.width, spec.composition.height);
         let opacity = self.eval_opacity(clip_time, spec.composition.width, spec.composition.height);
         let blend_mode_u32 = self.blend_mode.as_ref().map(|b| b.as_u32()).unwrap_or(0);
-        let expanded_effects = spec.expand_effects(&self.effects, clip_time, self.duration, spec.composition.width, spec.composition.height, 0);
-        let (grayscale, brightness) = eval_built_in_effects_from_effects(&expanded_effects, clip_time, self.duration, spec.composition.width, spec.composition.height);
 
+        // Per-clip effects (including grayscale and brightness) are dispatched
+        // uniformly via the effect pipeline so they apply in declared order
+        // without double-applying in the compositor pass.
         CompositorParams {
             position,
             scale,
@@ -1215,8 +1223,8 @@ impl Clip {
             opacity,
             clip_type: 0,
             blend_mode: blend_mode_u32,
-            grayscale,
-            brightness,
+            grayscale: 0,
+            brightness: 1.0,
             _padding: [0, 0],
             solid_color: [0.0, 0.0, 0.0, 1.0],
         }
@@ -2155,5 +2163,40 @@ mod validation_tests {
         assert_eq!(parse_bitrate("fast"), None);
         assert_eq!(parse_bitrate("-5M"), None);
         assert_eq!(parse_bitrate(""), None);
+    }
+
+    #[test]
+    fn preset_substitution_does_not_corrupt_prefix_names() {
+        let mut json = base_spec(serde_json::json!([{
+            "id": "main",
+            "clips": [{ "id": "a", "type": "media", "asset": "img", "duration": 1.0 }]
+        }]));
+        json["presets"] = serde_json::json!([{
+            "name": "pair",
+            "inputs": [
+                { "name": "x", "type": "float", "defaultValue": 2.0 },
+                { "name": "x_scale", "type": "float", "defaultValue": 10.0 }
+            ],
+            "filters": [{
+                "type": "brightness",
+                "params": {
+                    "factor": { "expression": "$x + $x_scale" }
+                }
+            }]
+        }]);
+        let spec = spec_from(json);
+        let effects = vec![Effect {
+            effect_type: "preset".to_string(),
+            shader: None,
+            preset: Some("pair".to_string()),
+            params: None,
+        }];
+        let expanded = spec.expand_effects(&effects, 0.0, 1.0, 16, 16, 0);
+        let factor = &expanded[0].params.as_ref().unwrap()["factor"];
+        let evaluated = evaluate_float(factor, 0.0, 1.0, 16, 16, -1.0);
+        assert!(
+            (evaluated - 12.0).abs() < 1e-4,
+            "expected $x + $x_scale = 12.0, got {evaluated} from {factor}"
+        );
     }
 }

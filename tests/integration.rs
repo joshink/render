@@ -694,6 +694,104 @@ fn test_15_remote_upload() {
     println!("test_15_remote_upload successfully verified end-to-end flow attempted S3 upload and failed as expected.");
 }
 
+#[test]
+fn test_per_clip_effects_on_media_solid_isolated_and_not_double_applied() {
+    let out_dir = std::env::temp_dir().join(format!("render_per_clip_fx_{}", std::process::id()));
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    // 1. Non-grayscale/brightness effect (`hue_rotate`) on a Solid clip must actually run,
+    //    and an overlay clip's `grayscale` must stay isolated from the red background track.
+    let out_path = out_dir.join("isolated.png");
+    let spec_json = serde_json::json!({
+        "version": "1.0",
+        "output": out_path.to_string_lossy(),
+        "composition": { "width": 64, "height": 64, "fps": 30, "duration": 1.0 },
+        "assets": {},
+        "tracks": [
+            {
+                "id": "bg",
+                "clips": [{
+                    "id": "bg_red",
+                    "type": "solid",
+                    "duration": 1.0,
+                    "solid_params": { "color": [1.0, 0.0, 0.0, 1.0] }
+                }]
+            },
+            {
+                "id": "fg_hue",
+                "clips": [{
+                    "id": "fg_shifted",
+                    "type": "solid",
+                    "duration": 1.0,
+                    "solid_params": { "color": [1.0, 0.0, 0.0, 1.0] },
+                    "transform": { "position": [32.0, 32.0], "scale": [0.5, 0.5] },
+                    "effects": [{ "type": "hue_rotate", "params": { "angle": 120.0 } }]
+                }]
+            }
+        ]
+    });
+    let spec = render::pipeline::finalize_spec(spec_json).unwrap();
+    render::pipeline::render(spec, &render::pipeline::RenderOptions::default(), &|_| {}).unwrap();
+
+    let img = image::open(&out_path).unwrap().to_rgba8();
+    // Corner (2, 2) belongs only to the background track: must remain red.
+    let corner = img.get_pixel(2, 2).0;
+    assert!(corner[0] > 230 && corner[1] < 20 && corner[2] < 20, "bg leaked effect: {:?}", corner);
+    // Center (32, 32) is the solid red clip rotated +120 deg in hue -> green!
+    let center = img.get_pixel(32, 32).0;
+    assert!(center[1] > 180 && center[0] < 80, "per-clip hue_rotate did not run: {:?}", center);
+
+    // 2. Brightness on a clip during a fade transition must be applied once (0.5),
+    //    not squared (0.25) by double-application in compositor + shader.
+    let tr_path = out_dir.join("transition_brightness.png");
+    let tr_spec_json = serde_json::json!({
+        "version": "1.0",
+        "output": tr_path.to_string_lossy(),
+        "composition": { "width": 64, "height": 64, "fps": 30, "duration": 2.0 },
+        "assets": {},
+        "tracks": [{
+            "id": "main",
+            "clips": [
+                {
+                    "id": "a",
+                    "type": "solid",
+                    "duration": 1.0,
+                    "solid_params": { "color": [1.0, 1.0, 1.0, 1.0] },
+                    "effects": [{ "type": "brightness", "params": { "factor": 0.5 } }]
+                },
+                {
+                    "id": "b",
+                    "type": "solid",
+                    "duration": 1.0,
+                    "solid_params": { "color": [1.0, 1.0, 1.0, 1.0] },
+                    "effects": [{ "type": "brightness", "params": { "factor": 0.5 } }]
+                }
+            ],
+            "transitions": [{
+                "id": "t1",
+                "type": "fade",
+                "from": "a",
+                "to": "b",
+                "start": 0.0,
+                "duration": 1.0
+            }]
+        }]
+    });
+    let tr_spec = render::pipeline::finalize_spec(tr_spec_json).unwrap();
+    render::pipeline::render(tr_spec, &render::pipeline::RenderOptions::default(), &|_| {}).unwrap();
+
+    let tr_img = image::open(&tr_path).unwrap().to_rgba8();
+    let px = tr_img.get_pixel(32, 32).0;
+    // Expected ~128 (0.5 * 255), NOT ~64 (0.25 * 255).
+    assert!(
+        (px[0] as i32 - 128).abs() <= 4,
+        "transition brightness should be ~128 (single pass), got {:?}",
+        px
+    );
+
+    let _ = std::fs::remove_dir_all(&out_dir);
+}
+
 
 
 
