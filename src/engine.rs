@@ -5,12 +5,14 @@
 //! and reads the final pixel buffer back to the CPU for encoding.
 
 use crate::config::{
-    get_typed_asset_id_from_effect, Asset, Clip, ClipType, CompositorParams, Effect, RenderSpec,
-    ScaleMode, ShaderRegistry, Transition,
+    get_typed_asset_id_from_effect, Asset, Clip, ClipType, CompositorParams, Effect,
+    EffectParamMetadata, RenderSpec, ScaleMode, ShaderRegistry, Transition,
 };
 use crate::error::{RenderError, Result};
-use crate::eval::{evaluate_float, evaluate_vec2, EvalContext};
+use crate::eval::EvalContext;
+use crate::shader_layout::{pack_shader_params, UniformStructLayout};
 use log::error;
+use std::sync::Arc;
 
 /// GPU-side uniform block for custom effect shaders.
 ///
@@ -38,206 +40,27 @@ pub struct TransitionEngineParams {
     pub height: u32,
 }
 
-/// Serialises a JSON parameter map into a tightly-packed byte buffer for GPU
-/// upload as a custom uniform block.
-///
-/// **Limitations:**
-/// - Parameters are sorted **alphabetically by key name**, so the shader
-///   author must declare their uniform fields in the same order.
-/// - Type detection is best-effort: JSON `f64` → `f32`, `bool` → `u32
-///   (0 or 1), `i64` → `i32`. Other JSON types (strings, arrays, objects)
-///   are silently skipped.
-/// - The returned buffer is zero-padded to **16-byte alignment** to satisfy
-///   WGSL uniform block requirements.
-/// - If the map is empty (or all values are skipped), a 16-byte zeroed
-///   buffer is returned so the GPU never receives a zero-length binding.
-pub fn pack_custom_params(
-    params: &std::collections::HashMap<String, serde_json::Value>,
-    ctx: EvalContext,
-) -> Vec<u8> {
-    let mut keys: Vec<&String> = params.keys().collect();
-    keys.sort(); // Naga reflection replaces this fallback path when shader layout is known
-
-    let mut buffer = Vec::new();
-    for key in keys {
-        let val = &params[key];
-
-        // 1. Detect vec2
-        let is_vec2 = if let Some(arr) = val.as_array() {
-            if arr.len() == 2 && arr[0].as_f64().is_some() && arr[1].as_f64().is_some() {
-                true
-            } else if !arr.is_empty() && arr[0].is_object() && arr[0].get("time").is_some() {
-                // Keyframe array. Check if value is an array of length 2
-                arr[0]
-                    .get("value")
-                    .and_then(|v| v.as_array())
-                    .map(|v_arr| v_arr.len() == 2)
-                    .unwrap_or(false)
-            } else {
-                false
-            }
-        } else if let Some(obj) = val.as_object() {
-            if let Some(expr_val) = obj.get("expression") {
-                if let Some(expr_str) = expr_val.as_str() {
-                    expr_str.starts_with('[') && expr_str.ends_with(']')
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
-        // 2. Detect bool
-        let is_bool = if val.is_boolean() {
-            true
-        } else if let Some(arr) = val.as_array() {
-            if !arr.is_empty() && arr[0].is_object() && arr[0].get("time").is_some() {
-                arr[0].get("value").map(|v| v.is_boolean()).unwrap_or(false)
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
-        // 3. Detect integer
-        let is_int = if val.is_i64() {
-            true
-        } else if let Some(arr) = val.as_array() {
-            if !arr.is_empty() && arr[0].is_object() && arr[0].get("time").is_some() {
-                arr[0].get("value").map(|v| v.is_i64()).unwrap_or(false)
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
-        // 4. Evaluate and pack based on type
-        if is_vec2 {
-            // WGSL std140 requires vec2<f32> to start on an 8-byte boundary.
-            // Insert padding so the shader's struct field lands where it
-            // expects, rather than 4 bytes early after an odd scalar run.
-            if !buffer.len().is_multiple_of(8) {
-                buffer.resize(buffer.len() + 4, 0);
-            }
-            let v = evaluate_vec2(val, ctx, [0.0, 0.0]);
-            buffer.extend_from_slice(bytemuck::bytes_of(&v[0]));
-            buffer.extend_from_slice(bytemuck::bytes_of(&v[1]));
-        } else if is_bool {
-            let f = evaluate_float(val, ctx, 0.0);
-            let val_u32 = if f > 0.5 { 1u32 } else { 0u32 };
-            buffer.extend_from_slice(bytemuck::bytes_of(&val_u32));
-        } else if is_int {
-            let f = evaluate_float(val, ctx, 0.0);
-            let val_i32 = f.round() as i32;
-            buffer.extend_from_slice(bytemuck::bytes_of(&val_i32));
-        } else {
-            let f = evaluate_float(val, ctx, 0.0);
-            buffer.extend_from_slice(bytemuck::bytes_of(&f));
-        }
-    }
-    align_uniform_buffer(&mut buffer);
-    buffer
+/// A GPU texture paired with its default `TextureView` so hot-loop compute
+/// passes reuse the view instead of allocating one per dispatch.
+pub(crate) struct RenderTexture {
+    pub(crate) texture: wgpu::Texture,
+    pub(crate) view: wgpu::TextureView,
 }
 
-fn align_uniform_buffer(buf: &mut Vec<u8>) {
-    let aligned = (buf.len() + 15) & !15;
-    buf.resize(aligned.max(16), 0);
-}
-
-pub fn pack_effect_params(registry: &ShaderRegistry, effect: &Effect, ctx: EvalContext) -> Vec<u8> {
-    if let Some(meta) = registry.find_effect(&effect.effect_type) {
-        let mut sorted_params = meta.params.clone();
-        sorted_params.sort_by(|a, b| a.target_name().cmp(b.target_name()));
-
-        let mut buffer = Vec::new();
-        for param in sorted_params {
-            if param.param_type == "depth_map" || param.param_type == "lut" {
-                let mut has_asset = 0i32;
-                if let Some(ref map) = effect.params {
-                    if let Some(val) = map.get(&param.name) {
-                        if let Some(s) = val.as_str() {
-                            if !s.is_empty() {
-                                has_asset = 1;
-                            }
-                        }
-                    }
-                }
-                buffer.extend_from_slice(bytemuck::bytes_of(&has_asset));
-            } else {
-                let default_val = param.default;
-                let val_f32 = effect
-                    .params
-                    .as_ref()
-                    .and_then(|map| map.get(&param.name))
-                    .map(|val| evaluate_float(val, ctx, default_val))
-                    .unwrap_or(default_val);
-
-                if param.param_type == "bool" {
-                    let val_i32 = if val_f32 > 0.5 { 1i32 } else { 0i32 };
-                    buffer.extend_from_slice(bytemuck::bytes_of(&val_i32));
-                } else {
-                    buffer.extend_from_slice(bytemuck::bytes_of(&val_f32));
-                }
-            }
-        }
-
-        align_uniform_buffer(&mut buffer);
-        buffer
-    } else if let Some(ref p) = effect.params {
-        pack_custom_params(p, ctx)
-    } else {
-        vec![0u8; 16]
+impl RenderTexture {
+    pub(crate) fn new(texture: wgpu::Texture) -> Self {
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self { texture, view }
     }
 }
 
-pub fn pack_transition_params(
-    registry: &ShaderRegistry,
-    tr: &Transition,
-    ctx: EvalContext,
-) -> Vec<u8> {
-    let shader_id = tr.shader.as_deref().unwrap_or(&tr.transition_type);
-    if let Some(meta) = registry.find_transition(shader_id) {
-        let mut sorted_params = meta.params.clone();
-        sorted_params.sort_by(|a, b| a.target_name().cmp(b.target_name()));
-
-        let mut buffer = Vec::new();
-        for param in sorted_params {
-            let default_val = param.default;
-            let val_f32 = tr
-                .params
-                .as_ref()
-                .and_then(|map| map.get(&param.name))
-                .map(|val| evaluate_float(val, ctx, default_val))
-                .unwrap_or(default_val);
-
-            if param.param_type == "bool" {
-                let val_i32 = if val_f32 > 0.5 { 1i32 } else { 0i32 };
-                buffer.extend_from_slice(bytemuck::bytes_of(&val_i32));
-            } else {
-                buffer.extend_from_slice(bytemuck::bytes_of(&val_f32));
-            }
-        }
-
-        align_uniform_buffer(&mut buffer);
-        buffer
-    } else if let Some(ref p) = tr.params {
-        pack_custom_params(p, ctx)
-    } else {
-        vec![0u8; 16]
-    }
-}
-
-/// Creates a texture view with the default descriptor.
-///
-/// A small helper that reduces visual noise at bind group construction sites
-/// where every texture needs a view with no special configuration.
-fn create_default_view(texture: &wgpu::Texture) -> wgpu::TextureView {
-    texture.create_view(&wgpu::TextureViewDescriptor::default())
+/// A compiled custom effect/transition shader paired with its naga-reflected
+/// `CustomParams` uniform layout and optional metadata defaults.
+#[derive(Clone)]
+pub(crate) struct CompiledShader {
+    pub(crate) pipeline: Arc<wgpu::ComputePipeline>,
+    pub(crate) layout: Option<UniformStructLayout>,
+    pub(crate) params_meta: Option<Vec<EffectParamMetadata>>,
 }
 
 /// Timeline data derived once from the immutable spec and reused for every
@@ -295,31 +118,32 @@ impl Timeline {
 /// They carry state across frames so that each frame can read the previous
 /// frame's feedback output while writing a new one.
 pub struct RenderContext {
-    pub(crate) device: std::sync::Arc<wgpu::Device>,
-    pub(crate) queue: std::sync::Arc<wgpu::Queue>,
+    pub(crate) device: Arc<wgpu::Device>,
+    pub(crate) queue: Arc<wgpu::Queue>,
     pub(crate) registry: ShaderRegistry,
-    pub(crate) gpu_textures: std::collections::HashMap<String, wgpu::Texture>,
+    pub(crate) gpu_textures: std::collections::HashMap<String, RenderTexture>,
     pub(crate) font_assets: std::collections::HashMap<String, Vec<u8>>,
-    pub(crate) transparent_texture: wgpu::Texture,
-    pub(crate) text_scratch_texture: wgpu::Texture,
-    pub(crate) texture_a: wgpu::Texture,
-    pub(crate) texture_b: wgpu::Texture,
-    pub(crate) texture_c: wgpu::Texture,
-    pub(crate) texture_d: wgpu::Texture,
-    pub(crate) clip_scratch_a: wgpu::Texture,
-    pub(crate) clip_scratch_b: wgpu::Texture,
-    pub(crate) feedback_texture_a: wgpu::Texture,
-    pub(crate) feedback_texture_b: wgpu::Texture,
+    pub(crate) transparent_texture: RenderTexture,
+    pub(crate) text_scratch_texture: RenderTexture,
+    pub(crate) texture_a: RenderTexture,
+    pub(crate) texture_b: RenderTexture,
+    pub(crate) texture_c: RenderTexture,
+    pub(crate) texture_d: RenderTexture,
+    pub(crate) clip_scratch_a: RenderTexture,
+    pub(crate) clip_scratch_b: RenderTexture,
+    pub(crate) feedback_texture_a: RenderTexture,
+    pub(crate) feedback_texture_b: RenderTexture,
     pub(crate) compositor_params_buffer: wgpu::Buffer,
     pub(crate) engine_params_buffer: wgpu::Buffer,
     pub(crate) custom_params_buffer: wgpu::Buffer,
     pub(crate) transition_engine_params_buffer: wgpu::Buffer,
     pub(crate) transition_custom_params_buffer: wgpu::Buffer,
-    pub(crate) compositor_pipeline: wgpu::ComputePipeline,
-    pub(crate) compositor_bind_group_layout: wgpu::BindGroupLayout,
-    pub(crate) custom_shader_pipelines: std::collections::HashMap<String, wgpu::ComputePipeline>,
-    pub(crate) effect_bind_group_layout: wgpu::BindGroupLayout,
-    pub(crate) transition_bind_group_layout: wgpu::BindGroupLayout,
+    pub(crate) compositor_pipeline: Arc<wgpu::ComputePipeline>,
+    pub(crate) compositor_bind_group_layout: Arc<wgpu::BindGroupLayout>,
+    pub(crate) custom_shader_pipelines: std::collections::HashMap<String, CompiledShader>,
+    pub(crate) known_shader_ids: Vec<String>,
+    pub(crate) effect_bind_group_layout: Arc<wgpu::BindGroupLayout>,
+    pub(crate) transition_bind_group_layout: Arc<wgpu::BindGroupLayout>,
     pub(crate) readback_buffer: wgpu::Buffer,
     pub(crate) bytes_per_row: u32,
     pub(crate) texture_size: wgpu::Extent3d,
@@ -334,8 +158,8 @@ impl RenderContext {
         clip: &Clip,
         ctx: EvalContext,
         spec: &RenderSpec,
-        input: &mut &'a wgpu::Texture,
-        output: &mut &'a wgpu::Texture,
+        input: &mut &'a RenderTexture,
+        output: &mut &'a RenderTexture,
     ) -> Result<()> {
         let expanded_effects = spec.expand_effects(&clip.effects, ctx, 0);
 
@@ -530,7 +354,7 @@ impl RenderContext {
     ///
     /// This is always the first step of each frame so that the composition
     /// starts from a clean slate.
-    fn clear_canvas(&self, texture: &wgpu::Texture) {
+    fn clear_canvas(&self, texture: &RenderTexture) {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -540,7 +364,7 @@ impl RenderContext {
             let _render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Clear Render Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &create_default_view(texture),
+                    view: &texture.view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
@@ -566,10 +390,10 @@ impl RenderContext {
     fn dispatch_compositor_pass<'a>(
         &self,
         label: &str,
-        media_texture: &wgpu::Texture,
+        media_texture: &RenderTexture,
         comp_params: &CompositorParams,
-        current_input: &mut &'a wgpu::Texture,
-        current_output: &mut &'a wgpu::Texture,
+        current_input: &mut &'a RenderTexture,
+        current_output: &mut &'a RenderTexture,
     ) {
         self.queue.write_buffer(
             &self.compositor_params_buffer,
@@ -583,21 +407,15 @@ impl RenderContext {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&create_default_view(
-                        current_input,
-                    )),
+                    resource: wgpu::BindingResource::TextureView(&current_input.view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&create_default_view(
-                        media_texture,
-                    )),
+                    resource: wgpu::BindingResource::TextureView(&media_texture.view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&create_default_view(
-                        current_output,
-                    )),
+                    resource: wgpu::BindingResource::TextureView(&current_output.view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -627,8 +445,8 @@ impl RenderContext {
         &self,
         clip: &Clip,
         ctx: EvalContext,
-        current_input: &mut &'a wgpu::Texture,
-        current_output: &mut &'a wgpu::Texture,
+        current_input: &mut &'a RenderTexture,
+        current_output: &mut &'a RenderTexture,
         isolate_for_effects: bool,
     ) {
         let mut comp_params = clip.eval_compositor_params(ctx);
@@ -647,8 +465,8 @@ impl RenderContext {
         let comp_width = ctx.width as f32;
         let comp_height = ctx.height as f32;
         if clip.clip_type == ClipType::Media {
-            let clip_width = media_texture_ref.width() as f32;
-            let clip_height = media_texture_ref.height() as f32;
+            let clip_width = media_texture_ref.texture.width() as f32;
+            let clip_height = media_texture_ref.texture.height() as f32;
             let base_scale = match clip.scale_mode.unwrap_or_default() {
                 ScaleMode::Stretch => [comp_width / clip_width, comp_height / clip_height],
                 ScaleMode::Fit => {
@@ -703,9 +521,9 @@ impl RenderContext {
         &self,
         clip: &Clip,
         ctx: EvalContext,
-        layer_texture: &wgpu::Texture,
-        current_input: &mut &'a wgpu::Texture,
-        current_output: &mut &'a wgpu::Texture,
+        layer_texture: &RenderTexture,
+        current_input: &mut &'a RenderTexture,
+        current_output: &mut &'a RenderTexture,
     ) {
         let comp_params = CompositorParams {
             position: [ctx.width as f32 * 0.5, ctx.height as f32 * 0.5],
@@ -734,8 +552,8 @@ impl RenderContext {
         &self,
         clip: &Clip,
         ctx: EvalContext,
-        current_input: &mut &'a wgpu::Texture,
-        current_output: &mut &'a wgpu::Texture,
+        current_input: &mut &'a RenderTexture,
+        current_output: &mut &'a RenderTexture,
         isolate_for_effects: bool,
     ) {
         if let Some(ref text_params) = clip.text_params {
@@ -774,7 +592,7 @@ impl RenderContext {
 
             self.queue.write_texture(
                 wgpu::ImageCopyTexture {
-                    texture: &self.text_scratch_texture,
+                    texture: &self.text_scratch_texture.texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
@@ -833,10 +651,10 @@ impl RenderContext {
         shader_id: &str,
         ctx: EvalContext,
         fps: u32,
-        current_input: &mut &'a wgpu::Texture,
-        current_output: &mut &'a wgpu::Texture,
+        current_input: &mut &'a RenderTexture,
+        current_output: &mut &'a RenderTexture,
     ) -> Result<()> {
-        let Some(pipeline) = self.custom_shader_pipelines.get(shader_id) else {
+        let Some(compiled) = self.custom_shader_pipelines.get(shader_id) else {
             return Err(RenderError::Shader(format!(
                 "Effect '{}' requires shader pipeline '{}', which was not compiled (available: {})",
                 effect.effect_type,
@@ -860,19 +678,22 @@ impl RenderContext {
             bytemuck::bytes_of(&engine_params),
         );
 
-        let custom_params_data = pack_effect_params(&self.registry, effect, ctx);
+        let custom_params_data = pack_shader_params(
+            compiled.layout.as_ref(),
+            compiled.params_meta.as_deref(),
+            effect.params.as_ref(),
+            ctx,
+        );
         self.queue
             .write_buffer(&self.custom_params_buffer, 0, &custom_params_data);
 
         let depth_texture_ref = get_typed_asset_id_from_effect(&self.registry, effect, "depth_map")
             .and_then(|asset_id| self.gpu_textures.get(&asset_id))
             .unwrap_or(&self.transparent_texture);
-        let depth_view = create_default_view(depth_texture_ref);
 
         let lut_texture_ref = get_typed_asset_id_from_effect(&self.registry, effect, "lut")
             .and_then(|asset_id| self.gpu_textures.get(&asset_id))
             .unwrap_or(&self.transparent_texture);
-        let lut_view = create_default_view(lut_texture_ref);
 
         let frame_idx = (ctx.time * fps as f32).round() as u32;
         let (feedback_in, feedback_out) = if frame_idx.is_multiple_of(2) {
@@ -880,8 +701,6 @@ impl RenderContext {
         } else {
             (&self.feedback_texture_b, &self.feedback_texture_a)
         };
-        let feedback_in_view = create_default_view(feedback_in);
-        let feedback_out_view = create_default_view(feedback_out);
 
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(&format!("Effect Bind Group: {}", shader_id)),
@@ -889,15 +708,11 @@ impl RenderContext {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&create_default_view(
-                        current_input,
-                    )),
+                    resource: wgpu::BindingResource::TextureView(&current_input.view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&create_default_view(
-                        current_output,
-                    )),
+                    resource: wgpu::BindingResource::TextureView(&current_output.view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -909,19 +724,19 @@ impl RenderContext {
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&depth_view),
+                    resource: wgpu::BindingResource::TextureView(&depth_texture_ref.view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&feedback_in_view),
+                    resource: wgpu::BindingResource::TextureView(&feedback_in.view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 6,
-                    resource: wgpu::BindingResource::TextureView(&feedback_out_view),
+                    resource: wgpu::BindingResource::TextureView(&feedback_out.view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 7,
-                    resource: wgpu::BindingResource::TextureView(&lut_view),
+                    resource: wgpu::BindingResource::TextureView(&lut_texture_ref.view),
                 },
             ],
         });
@@ -936,7 +751,7 @@ impl RenderContext {
                 label: Some(&format!("Effect Compute Pass: {}", shader_id)),
                 timestamp_writes: None,
             });
-            compute_pass.set_pipeline(pipeline);
+            compute_pass.set_pipeline(&compiled.pipeline);
             compute_pass.set_bind_group(0, &bind_group, &[]);
             compute_pass.dispatch_workgroups(self.workgroups_x, self.workgroups_y, 1);
         }
@@ -1024,13 +839,7 @@ impl RenderContext {
     }
 
     fn known_pipeline_ids(&self) -> String {
-        let mut known: Vec<&str> = self
-            .custom_shader_pipelines
-            .keys()
-            .map(|s| s.as_str())
-            .collect();
-        known.sort_unstable();
-        known.join(", ")
+        self.known_shader_ids.join(", ")
     }
 
     fn dispatch_expanded_effects<'a>(
@@ -1038,8 +847,8 @@ impl RenderContext {
         effects: &[Effect],
         ctx: EvalContext,
         fps: u32,
-        current_input: &mut &'a wgpu::Texture,
-        current_output: &mut &'a wgpu::Texture,
+        current_input: &mut &'a RenderTexture,
+        current_output: &mut &'a RenderTexture,
     ) -> Result<()> {
         for effect in effects {
             let shader_id = effect.shader.as_ref().unwrap_or(&effect.effect_type);
@@ -1053,12 +862,12 @@ impl RenderContext {
         tr: &Transition,
         progress: f32,
         ctx: EvalContext,
-        tex_from: &wgpu::Texture,
-        tex_to: &wgpu::Texture,
-        output_tex: &wgpu::Texture,
+        tex_from: &RenderTexture,
+        tex_to: &RenderTexture,
+        output_tex: &RenderTexture,
     ) -> Result<()> {
         let shader_id = tr.shader.as_deref().unwrap_or(&tr.transition_type);
-        let Some(pipeline) = self.custom_shader_pipelines.get(shader_id) else {
+        let Some(compiled) = self.custom_shader_pipelines.get(shader_id) else {
             return Err(RenderError::Shader(format!(
                 "Transition '{}' requires shader pipeline '{}', which was not compiled (available: {})",
                 tr.id,
@@ -1079,7 +888,12 @@ impl RenderContext {
             bytemuck::bytes_of(&transition_params),
         );
 
-        let custom_params_data = pack_transition_params(&self.registry, tr, ctx);
+        let custom_params_data = pack_shader_params(
+            compiled.layout.as_ref(),
+            compiled.params_meta.as_deref(),
+            tr.params.as_ref(),
+            ctx,
+        );
         self.queue.write_buffer(
             &self.transition_custom_params_buffer,
             0,
@@ -1092,15 +906,15 @@ impl RenderContext {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&create_default_view(tex_from)),
+                    resource: wgpu::BindingResource::TextureView(&tex_from.view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&create_default_view(tex_to)),
+                    resource: wgpu::BindingResource::TextureView(&tex_to.view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&create_default_view(output_tex)),
+                    resource: wgpu::BindingResource::TextureView(&output_tex.view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -1123,7 +937,7 @@ impl RenderContext {
                 label: Some(&format!("Transition Compute Pass: {}", shader_id)),
                 timestamp_writes: None,
             });
-            compute_pass.set_pipeline(pipeline);
+            compute_pass.set_pipeline(&compiled.pipeline);
             compute_pass.set_bind_group(0, &bind_group, &[]);
             compute_pass.dispatch_workgroups(self.workgroups_x, self.workgroups_y, 1);
         }
@@ -1131,7 +945,7 @@ impl RenderContext {
         Ok(())
     }
 
-    fn copy_texture(&self, source: &wgpu::Texture, destination: &wgpu::Texture) {
+    fn copy_texture(&self, source: &RenderTexture, destination: &RenderTexture) {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1139,13 +953,13 @@ impl RenderContext {
             });
         encoder.copy_texture_to_texture(
             wgpu::ImageCopyTexture {
-                texture: source,
+                texture: &source.texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::ImageCopyTexture {
-                texture: destination,
+                texture: &destination.texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -1179,7 +993,7 @@ impl RenderContext {
     /// premultiplied RGB is exactly the result of flattening onto black.
     fn readback_pixels(
         &self,
-        source_texture: &wgpu::Texture,
+        source_texture: &RenderTexture,
         spec: &RenderSpec,
     ) -> Result<Vec<u8>> {
         let mut encoder = self
@@ -1189,7 +1003,7 @@ impl RenderContext {
             });
         encoder.copy_texture_to_buffer(
             wgpu::ImageCopyTexture {
-                texture: source_texture,
+                texture: &source_texture.texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -1248,36 +1062,8 @@ impl RenderContext {
 }
 
 #[cfg(test)]
-mod pack_tests {
+mod timeline_tests {
     use super::*;
-
-    #[test]
-    fn vec2_is_padded_to_eight_byte_alignment() {
-        // Sorted keys: "a" (scalar, offset 0..4), then "z" (vec2). std140
-        // requires the vec2 at offset 8, so bytes 4..8 must be padding.
-        let mut params = std::collections::HashMap::new();
-        params.insert("a".to_string(), serde_json::json!(1.0));
-        params.insert("z".to_string(), serde_json::json!([2.0, 3.0]));
-
-        let buf = pack_custom_params(&params, EvalContext::clip_only(0.0, 1.0, 100, 100));
-
-        assert_eq!(
-            &buf[0..4],
-            bytemuck::bytes_of(&1.0f32),
-            "scalar at offset 0"
-        );
-        assert_eq!(&buf[4..8], &[0u8; 4], "padding before vec2");
-        assert_eq!(
-            &buf[8..12],
-            bytemuck::bytes_of(&2.0f32),
-            "vec2.x at offset 8"
-        );
-        assert_eq!(
-            &buf[12..16],
-            bytemuck::bytes_of(&3.0f32),
-            "vec2.y at offset 12"
-        );
-    }
 
     /// `Timeline::build` must preserve per-track order and produce exactly the
     /// same start times and resolved transitions the per-track methods do — the

@@ -1387,7 +1387,11 @@ pub fn get_typed_asset_id_from_effect(
     effect: &Effect,
     param_type: &str,
 ) -> Option<String> {
-    let meta = registry.find_effect(&effect.effect_type)?;
+    let meta = effect
+        .shader
+        .as_deref()
+        .and_then(|id| registry.find_effect(id))
+        .or_else(|| registry.find_effect(&effect.effect_type))?;
     let params = effect.params.as_ref()?;
     for param in &meta.params {
         if param.param_type == param_type {

@@ -566,26 +566,32 @@ objects, one per spot-checked frame.
 
 ## 7. Custom-Shader Parameter Contract
 
-Custom shaders (and any effect without registered metadata) receive their
-`params` map packed into a single uniform buffer. The packing is **positional,
-not name-matched**, so authors **MUST** observe this contract:
+Custom shaders (and registered effects/transitions) receive their `params` map
+packed into a uniform buffer at `@group(0) @binding(3)` (effects) or
+`@group(0) @binding(4)` (transitions).
 
-1. **Ordering.** Parameters are sorted **alphabetically by key**, then written
-   in that order. A shader's `CustomParams` struct fields **MUST** be declared
-   in the same alphabetical order.
-2. **Type inference** from the JSON value:
-   * number with a fractional part / expression / general number → `f32`;
-   * boolean → `u32` (`0` or `1`);
-   * integer → `i32`;
-   * 2-element numeric array or bracketed `"[…, …]"` expression → `vec2<f32>`
-     (8-byte aligned per std140).
-   * Other types (strings, longer arrays, objects) are skipped.
-3. **Alignment.** The buffer is zero-padded to a 16-byte multiple. An empty map
-   yields a 16-byte zero buffer so the binding is never zero-length.
+Before handing a shader to the GPU, the engine parses and validates the WGSL
+source with `naga` and reflects the `CustomParams` uniform struct's exact field
+names, types, and byte offsets:
+
+1. **Name-matched packing.** Parameters are matched **by field name** (not
+   alphabetical position), so `CustomParams` fields may be declared in any
+   order, and callers may omit any subset of parameters without misaligning
+   other fields. Omitted fields receive their `EFFECTS_METADATA` /
+   `TRANSITION_METADATA` default (if present) or `0.0`.
+2. **Supported field types.** `f32`, `i32`, `u32`, `vec2<f32>`, `vec3<f32>`,
+   and `vec4<f32>` (every field supports literals, keyframes, and expressions).
+   Fields starting with `_` or containing `padding` are treated as alignment
+   padding and zero-filled automatically.
+3. **Buffer size & alignment.** The buffer is zero-padded to a 16-byte multiple
+   (minimum 16 bytes, maximum 1024 bytes). Shaders with no custom uniform block
+   (such as `fade`) receive a 16-byte zero buffer.
+4. **Validation.** WGSL syntax/validation errors and unsupported uniform types
+   return a clean shader error before GPU pipeline creation.
 
 Every custom shader also receives a standard `EngineParams` uniform at
 `@binding(2)`: `{ time, clip_time, progress, width, height }` (transitions add a
-second input texture and use `TransitionEngineParams`).
+second input texture and use `TransitionEngineParams` at `@binding(3)`).
 
 ---
 

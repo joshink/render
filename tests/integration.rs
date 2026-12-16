@@ -953,3 +953,123 @@ fn test_per_clip_effects_on_media_solid_isolated_and_not_double_applied() {
 
     let _ = std::fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn test_naga_reflected_unordered_custom_shader_and_invalid_wgsl_error() {
+    let out_dir =
+        std::env::temp_dir().join(format!("render_naga_reflection_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    // Non-alphabetical CustomParams with vec4 + f32; caller omits `a_bias`
+    // (must default to 0.0) and sets `z_tint` + `m_scale`.
+    let custom_shader_path = out_dir.join("unordered_tint.wgsl");
+    std::fs::write(
+        &custom_shader_path,
+        r#"
+@group(0) @binding(0) var input_tex: texture_2d<f32>;
+@group(0) @binding(1) var output_tex: texture_storage_2d<rgba8unorm, write>;
+
+struct EngineParams {
+    time: f32,
+    clip_time: f32,
+    progress: f32,
+    width: u32,
+    height: u32,
+}
+@group(0) @binding(2) var<uniform> engine: EngineParams;
+
+struct CustomParams {
+    z_tint: vec4<f32>,
+    a_bias: f32,
+    m_scale: f32,
+}
+@group(0) @binding(3) var<uniform> params: CustomParams;
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= engine.width || id.y >= engine.height) { return; }
+    let src = textureLoad(input_tex, vec2<i32>(id.xy), 0);
+    let rgb = src.rgb * params.z_tint.rgb * params.m_scale + vec3<f32>(params.a_bias);
+    textureStore(output_tex, vec2<i32>(id.xy), vec4<f32>(rgb, src.a));
+}
+"#,
+    )
+    .unwrap();
+
+    let out_path = out_dir.join("tinted.png");
+    let spec_json = serde_json::json!({
+        "version": "1.0",
+        "output": out_path.to_string_lossy(),
+        "composition": { "width": 32, "height": 32, "fps": 30, "duration": 1.0 },
+        "assets": {
+            "tint_fx": { "type": "shader", "path": custom_shader_path.to_string_lossy() }
+        },
+        "tracks": [{
+            "id": "bg",
+            "clips": [{
+                "id": "white",
+                "type": "solid",
+                "duration": 1.0,
+                "solid_params": { "color": [1.0, 1.0, 1.0, 1.0] },
+                "effects": [{
+                    "type": "custom_shader",
+                    "shader": "tint_fx",
+                    "params": {
+                        "z_tint": [0.2, 0.8, 0.4, 1.0],
+                        "m_scale": 0.5
+                    }
+                }]
+            }]
+        }]
+    });
+    let spec = render::pipeline::finalize_spec(spec_json).unwrap();
+    render::pipeline::render(spec, &render::pipeline::RenderOptions::default(), &|_| {}).unwrap();
+
+    let img = image::open(&out_path).unwrap().to_rgba8();
+    let px = img.get_pixel(16, 16).0;
+    // Expected RGB ~= [0.1, 0.4, 0.2] * 255 = [26, 102, 51]
+    assert!(
+        (px[0] as i32 - 26).abs() <= 3
+            && (px[1] as i32 - 102).abs() <= 3
+            && (px[2] as i32 - 51).abs() <= 3,
+        "unexpected reflected shader pixel: {:?}",
+        px
+    );
+
+    // Malformed WGSL must return Err(RenderError::Shader) cleanly (no panic).
+    let broken_shader_path = out_dir.join("broken.wgsl");
+    std::fs::write(&broken_shader_path, "fn main( { invalid wgsl").unwrap();
+    let broken_spec_json = serde_json::json!({
+        "version": "1.0",
+        "output": out_dir.join("broken.png").to_string_lossy(),
+        "composition": { "width": 32, "height": 32, "fps": 30, "duration": 1.0 },
+        "assets": {
+            "bad_fx": { "type": "shader", "path": broken_shader_path.to_string_lossy() }
+        },
+        "tracks": [{
+            "id": "bg",
+            "clips": [{
+                "id": "c1",
+                "type": "solid",
+                "duration": 1.0,
+                "solid_params": { "color": [1.0, 1.0, 1.0, 1.0] },
+                "effects": [{ "type": "custom_shader", "shader": "bad_fx" }]
+            }]
+        }]
+    });
+    let broken_spec = render::pipeline::finalize_spec(broken_spec_json).unwrap();
+    let err = render::pipeline::render(
+        broken_spec,
+        &render::pipeline::RenderOptions::default(),
+        &|_| {},
+    )
+    .err()
+    .expect("broken WGSL should fail cleanly");
+    assert!(
+        matches!(err, render::error::RenderError::Shader(_)),
+        "expected RenderError::Shader, got {:?}",
+        err
+    );
+
+    let _ = std::fs::remove_dir_all(&out_dir);
+}

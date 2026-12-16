@@ -13,6 +13,7 @@
 //! - [`kdl_spec`] — One-way KDL front-end transpiler into canonical spec JSON.
 //! - [`layout`] — Stack-based text layout, variable-font shaping/rasterization, and glyph transitions.
 //! - [`lut`] — `.cube` (1D/3D) and HALD CLUT parser and GPU strip-atlas builder.
+//! - [`shader_layout`] — WGSL validation and `CustomParams` uniform reflection via `naga`.
 //! - [`engine`] — GPU render pipeline: texture management, shader dispatch, and CPU readback.
 //! - [`pipeline`] — End-to-end render pipeline (spec → rendered/uploaded output), shared by CLI and server.
 //! - [`download`] — Remote HTTP(S) asset fetching with bounded LRU caching.
@@ -29,4 +30,5 @@ pub mod layout;
 pub mod lut;
 pub mod pipeline;
 pub mod serve;
+pub mod shader_layout;
 pub mod upload;

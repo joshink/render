@@ -282,56 +282,69 @@ fn evaluate_bracketed_vec<const N: usize>(
     }))
 }
 
-/// Evaluates a JSON value as an `[f32; 2]` vector.
-/// Supports literal `[x, y]`, per-element dynamic values, scalar broadcast,
-/// keyframe arrays, and bracketed expressions `"[exprX, exprY]"`.
-pub fn evaluate_vec2(value: &serde_json::Value, ctx: EvalContext, default: [f32; 2]) -> [f32; 2] {
+fn evaluate_vec<const N: usize>(
+    value: &serde_json::Value,
+    ctx: EvalContext,
+    default: [f32; N],
+    label: &str,
+) -> [f32; N] {
     if value.is_null() {
         return default;
     }
     if let Some(arr) = value.as_array() {
-        // Keyframe array: [{ "time": t, "value": [x, y] | n }, ...]
-        let parse = |v_val: &serde_json::Value| -> Option<[f32; 2]> {
+        let parse = |v_val: &serde_json::Value| -> Option<[f32; N]> {
             if let Some(v_arr) = v_val.as_array() {
-                if v_arr.len() != 2 {
+                if v_arr.len() != N {
                     return None;
                 }
-                Some([v_arr[0].as_f64()? as f32, v_arr[1].as_f64()? as f32])
+                let mut out = [0.0f32; N];
+                for (dst, elem) in out.iter_mut().zip(v_arr.iter()) {
+                    *dst = elem.as_f64()? as f32;
+                }
+                Some(out)
             } else {
-                v_val.as_f64().map(|n| [n as f32; 2])
+                v_val.as_f64().map(|n| [n as f32; N])
             }
         };
-        let lerp2 = |a: [f32; 2], b: [f32; 2], t: f32| std::array::from_fn(|i| lerp(a[i], b[i], t));
-        if let Some(v) = evaluate_keyframes(arr, ctx.clip_time, parse, lerp2) {
+        let lerp_n =
+            |a: [f32; N], b: [f32; N], t: f32| std::array::from_fn(|i| lerp(a[i], b[i], t));
+        if let Some(v) = evaluate_keyframes(arr, ctx.clip_time, parse, lerp_n) {
             return v;
         }
-        // 2-element array (literal numbers or per-element dynamic values)
-        if arr.len() == 2 {
-            return [
-                evaluate_float(&arr[0], ctx, default[0]),
-                evaluate_float(&arr[1], ctx, default[1]),
-            ];
+        if arr.len() == N {
+            return std::array::from_fn(|i| evaluate_float(&arr[i], ctx, default[i]));
         }
     }
     if let Some(num) = value.as_f64() {
-        return [num as f32, num as f32];
+        return [num as f32; N];
     }
     if let Some(expr_str) = extract_expression(value) {
         if let Some(v) = evaluate_bracketed_vec(expr_str, ctx, default) {
             return v;
         }
-        // Scalar expression broadcast to both components.
         let s = evaluate_simple_expression(expr_str, ctx, default[0]);
-        return [s, s];
+        return [s; N];
     }
     let key = value.to_string();
     warn_expression_once(&key, || {
         format!(
-            "Could not evaluate {} as a vec2; using default {:?}",
-            key, default
+            "Could not evaluate {} as a {}; using default {:?}",
+            key, label, default
         )
     });
     default
+}
+
+/// Evaluates a JSON value as an `[f32; 2]` vector.
+/// Supports literal `[x, y]`, per-element dynamic values, scalar broadcast,
+/// keyframe arrays, and bracketed expressions `"[exprX, exprY]"`.
+pub fn evaluate_vec2(value: &serde_json::Value, ctx: EvalContext, default: [f32; 2]) -> [f32; 2] {
+    evaluate_vec(value, ctx, default, "vec2")
+}
+
+/// Evaluates a JSON value as an `[f32; 3]` vector.
+pub fn evaluate_vec3(value: &serde_json::Value, ctx: EvalContext, default: [f32; 3]) -> [f32; 3] {
+    evaluate_vec(value, ctx, default, "vec3")
 }
 
 /// Evaluates an optional scale value (scalar or `[sx, sy]`).
@@ -350,54 +363,7 @@ pub fn evaluate_scale_vec2(
 /// Supports literal/per-element 4-element arrays, scalar broadcast, keyframe
 /// arrays, and bracketed expressions `"[r, g, b, a]"`.
 pub fn evaluate_vec4(value: &serde_json::Value, ctx: EvalContext, default: [f32; 4]) -> [f32; 4] {
-    if value.is_null() {
-        return default;
-    }
-    if let Some(arr) = value.as_array() {
-        let parse = |v_val: &serde_json::Value| -> Option<[f32; 4]> {
-            if let Some(v_arr) = v_val.as_array() {
-                if v_arr.len() != 4 {
-                    return None;
-                }
-                Some([
-                    v_arr[0].as_f64()? as f32,
-                    v_arr[1].as_f64()? as f32,
-                    v_arr[2].as_f64()? as f32,
-                    v_arr[3].as_f64()? as f32,
-                ])
-            } else {
-                v_val.as_f64().map(|n| [n as f32; 4])
-            }
-        };
-        let lerp4 = |a: [f32; 4], b: [f32; 4], t: f32| std::array::from_fn(|i| lerp(a[i], b[i], t));
-        if let Some(v) = evaluate_keyframes(arr, ctx.clip_time, parse, lerp4) {
-            return v;
-        }
-        if arr.len() == 4 {
-            return [
-                evaluate_float(&arr[0], ctx, default[0]),
-                evaluate_float(&arr[1], ctx, default[1]),
-                evaluate_float(&arr[2], ctx, default[2]),
-                evaluate_float(&arr[3], ctx, default[3]),
-            ];
-        }
-    }
-    if let Some(num) = value.as_f64() {
-        return [num as f32; 4];
-    }
-    if let Some(expr_str) = extract_expression(value) {
-        if let Some(v) = evaluate_bracketed_vec(expr_str, ctx, default) {
-            return v;
-        }
-    }
-    let key = value.to_string();
-    warn_expression_once(&key, || {
-        format!(
-            "Could not evaluate {} as a vec4; using default {:?}",
-            key, default
-        )
-    });
-    default
+    evaluate_vec(value, ctx, default, "vec4")
 }
 
 /// Evaluates a JSON value as padding: `[top, right, bottom, left]`.

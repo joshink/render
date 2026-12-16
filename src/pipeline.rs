@@ -12,16 +12,21 @@
 
 use crate::config::*;
 use crate::download::fetch_remote_url;
-use crate::engine::{EngineParams, RenderContext, Timeline, TransitionEngineParams};
+use crate::engine::{
+    CompiledShader, EngineParams, RenderContext, RenderTexture, Timeline, TransitionEngineParams,
+};
 use crate::error::{RenderError, Result};
 use crate::eval::{reset_expression_warnings, sort_value_keyframes};
+use crate::shader_layout::{parse_and_validate_wgsl, reflect_custom_params_layout};
 use crate::upload::{upload_gcs, upload_mux, upload_s3, upload_signed_url};
 use log::{error, info, warn};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::Instant;
 
 // ─── Public API ───────────────────────────────────────────────────────────────
@@ -365,59 +370,95 @@ fn load_font_assets(spec: &RenderSpec) -> Result<HashMap<String, Vec<u8>>> {
     Ok(font_assets)
 }
 
-// ─── GPU initialisation ──────────────────────────────────────────────────────
+// ─── GPU initialisation & per-thread pipeline cache ──────────────────────────
 
 /// One thread's cached GPU handle — `(device, queue, adapter_name)` — shared
 /// across the renders that thread runs.
-type GpuHandle = (
-    std::sync::Arc<wgpu::Device>,
-    std::sync::Arc<wgpu::Queue>,
-    String,
-);
+type GpuHandle = (Arc<wgpu::Device>, Arc<wgpu::Queue>, String);
+
+/// Cached built-in library shader (pipeline + reflected layout + metadata).
+#[derive(Clone)]
+struct CachedLibraryShader {
+    compiled: CompiledShader,
+    effect_meta: Option<EffectMetadata>,
+    transition_meta: Option<TransitionMetadata>,
+}
+
+/// Per-thread GPU device, reusable bind-group/pipeline layouts, and compiled
+/// built-in shader cache. Keeping the shader cache inside `GpuState` guarantees
+/// that [`invalidate_gpu_cache`] drops stale pipelines atomically whenever a
+/// device is lost.
+struct GpuState {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    adapter_name: String,
+    compositor_bind_group_layout: Arc<wgpu::BindGroupLayout>,
+    compositor_pipeline_layout: wgpu::PipelineLayout,
+    effect_bind_group_layout: Arc<wgpu::BindGroupLayout>,
+    effect_pipeline_layout: wgpu::PipelineLayout,
+    transition_bind_group_layout: Arc<wgpu::BindGroupLayout>,
+    transition_pipeline_layout: wgpu::PipelineLayout,
+    compositor_pipelines: HashMap<PathBuf, Arc<wgpu::ComputePipeline>>,
+    library_shaders: HashMap<(PathBuf, bool), CachedLibraryShader>,
+}
 
 thread_local! {
-    /// Per-thread GPU device cache. Adapter discovery and device creation cost
-    /// seconds and churn driver handles, so in serve mode each worker thread
-    /// initialises once and reuses the device for every job it processes. The
-    /// cache is per-thread rather than per-process because a `wgpu::Device`
-    /// poisoned by one worker's device loss must not take down its siblings.
+    /// Per-thread GPU state cache. Adapter discovery, device creation, and
+    /// Metal/Vulkan shader compilation cost seconds, so each worker thread
+    /// initialises once and reuses its device, layouts, and compiled built-in
+    /// library pipelines across jobs. The cache is per-thread rather than
+    /// per-process because a `wgpu::Device` poisoned by one worker's device
+    /// loss must not take down its siblings.
     ///
     /// `ManuallyDrop` keeps the TLS destructor from dropping the device at
     /// thread exit: wgpu's teardown touches other thread-locals that may
     /// already be destroyed by then, which panics and aborts the process.
     /// The handle is intentionally leaked at thread exit; explicit cleanup
     /// goes through [`invalidate_gpu_cache`].
-    static GPU_CACHE: std::cell::RefCell<Option<std::mem::ManuallyDrop<GpuHandle>>> =
+    static GPU_CACHE: std::cell::RefCell<Option<std::mem::ManuallyDrop<GpuState>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Drops this thread's cached GPU device so the next render re-initialises
-/// from scratch. Call after a failed or panicked render: device loss is the
-/// most common cause, and a lost device fails every subsequent submission.
+/// Drops this thread's cached GPU device and compiled shader pipelines so the
+/// next render re-initialises from scratch. Call after a failed or panicked
+/// render: device loss is the most common cause, and a lost device fails every
+/// subsequent submission.
 pub fn invalidate_gpu_cache() {
     GPU_CACHE.with(|cache| {
-        if let Some(handle) = cache.borrow_mut().take() {
-            drop(std::mem::ManuallyDrop::into_inner(handle));
+        if let Some(state) = cache.borrow_mut().take() {
+            drop(std::mem::ManuallyDrop::into_inner(state));
         }
     });
 }
 
-/// Returns this thread's cached GPU device, initialising it on first use.
-fn acquire_gpu() -> Result<GpuHandle> {
+/// Runs `f` with a mutable reference to this thread's cached [`GpuState`],
+/// initialising the GPU on first use.
+fn with_gpu_state_mut<R>(f: impl FnOnce(&mut GpuState) -> Result<R>) -> Result<R> {
     GPU_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some(handle) = cache.as_ref() {
-            return Ok(GpuHandle::clone(handle));
+        let mut guard = cache.borrow_mut();
+        if guard.is_none() {
+            let state = init_gpu()?;
+            *guard = Some(std::mem::ManuallyDrop::new(state));
         }
-        let handle = init_gpu()?;
-        *cache = Some(std::mem::ManuallyDrop::new(handle.clone()));
-        Ok(handle)
+        let state = guard.as_mut().expect("initialized above");
+        f(state)
     })
 }
 
-/// Creates the wgpu instance, selects a high-performance adapter, and opens
-/// the device + queue.
-fn init_gpu() -> Result<GpuHandle> {
+/// Returns this thread's cached GPU device, initialising it on first use.
+fn acquire_gpu() -> Result<GpuHandle> {
+    with_gpu_state_mut(|state| {
+        Ok((
+            Arc::clone(&state.device),
+            Arc::clone(&state.queue),
+            state.adapter_name.clone(),
+        ))
+    })
+}
+
+/// Creates the wgpu instance, selects a high-performance adapter, opens the
+/// device + queue, and creates the shared bind-group and pipeline layouts.
+fn init_gpu() -> Result<GpuState> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::all(),
         ..Default::default()
@@ -443,11 +484,87 @@ fn init_gpu() -> Result<GpuHandle> {
     ))
     .map_err(|e| RenderError::Gpu(format!("Failed to create GPU device: {}", e)))?;
 
-    Ok((
-        std::sync::Arc::new(device),
-        std::sync::Arc::new(queue),
+    // Bindings: 0 = canvas (input), 1 = clip media texture, 2 = output,
+    // 3 = CompositorParams uniform. Must match compositor.wgsl.
+    let compositor_bind_group_layout = Arc::new(device.create_bind_group_layout(
+        &wgpu::BindGroupLayoutDescriptor {
+            label: Some("Compositor Bind Group Layout"),
+            entries: &[
+                texture_entry(0),
+                texture_entry(1),
+                storage_texture_entry(2),
+                uniform_entry(3),
+            ],
+        },
+    ));
+    let compositor_pipeline_layout =
+        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Compositor Pipeline Layout"),
+            bind_group_layouts: &[&compositor_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+
+    // Bindings: 0 = input, 1 = output, 2 = EngineParams uniform,
+    // 3 = CustomParams uniform, 4 = depth map, 5 = feedback in,
+    // 6 = feedback out, 7 = LUT atlas. Must match the effect-shader contract
+    // (see SPEC.md §7). Unused texture slots are bound to the transparent
+    // fallback texture.
+    let effect_bind_group_layout = Arc::new(device.create_bind_group_layout(
+        &wgpu::BindGroupLayoutDescriptor {
+            label: Some("Effect Bind Group Layout"),
+            entries: &[
+                texture_entry(0),
+                storage_texture_entry(1),
+                uniform_entry(2),
+                uniform_entry(3),
+                texture_entry(4),
+                texture_entry(5),
+                storage_texture_entry(6),
+                texture_entry(7),
+            ],
+        },
+    ));
+    let effect_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("Effect Pipeline Layout"),
+        bind_group_layouts: &[&effect_bind_group_layout],
+        push_constant_ranges: &[],
+    });
+
+    // Bindings: 0 = "from" clip texture, 1 = "to" clip texture, 2 = output,
+    // 3 = TransitionEngineParams uniform, 4 = custom params uniform. Must
+    // match the transition-shader contract.
+    let transition_bind_group_layout = Arc::new(device.create_bind_group_layout(
+        &wgpu::BindGroupLayoutDescriptor {
+            label: Some("Transition Bind Group Layout"),
+            entries: &[
+                texture_entry(0),
+                texture_entry(1),
+                storage_texture_entry(2),
+                uniform_entry(3),
+                uniform_entry(4),
+            ],
+        },
+    ));
+    let transition_pipeline_layout =
+        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Transition Pipeline Layout"),
+            bind_group_layouts: &[&transition_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+
+    Ok(GpuState {
+        device: Arc::new(device),
+        queue: Arc::new(queue),
         adapter_name,
-    ))
+        compositor_bind_group_layout,
+        compositor_pipeline_layout,
+        effect_bind_group_layout,
+        effect_pipeline_layout,
+        transition_bind_group_layout,
+        transition_pipeline_layout,
+        compositor_pipelines: HashMap::new(),
+        library_shaders: HashMap::new(),
+    })
 }
 
 // ─── GPU resources ────────────────────────────────────────────────────────────
@@ -455,16 +572,16 @@ fn init_gpu() -> Result<GpuHandle> {
 const CUSTOM_PARAMS_BUFFER_SIZE: u64 = 1024;
 
 struct GpuResources {
-    texture_a: wgpu::Texture,
-    texture_b: wgpu::Texture,
-    texture_c: wgpu::Texture,
-    texture_d: wgpu::Texture,
-    clip_scratch_a: wgpu::Texture,
-    clip_scratch_b: wgpu::Texture,
-    feedback_texture_a: wgpu::Texture,
-    feedback_texture_b: wgpu::Texture,
-    text_scratch_texture: wgpu::Texture,
-    transparent_texture: wgpu::Texture,
+    texture_a: RenderTexture,
+    texture_b: RenderTexture,
+    texture_c: RenderTexture,
+    texture_d: RenderTexture,
+    clip_scratch_a: RenderTexture,
+    clip_scratch_b: RenderTexture,
+    feedback_texture_a: RenderTexture,
+    feedback_texture_b: RenderTexture,
+    text_scratch_texture: RenderTexture,
+    transparent_texture: RenderTexture,
     compositor_params_buffer: wgpu::Buffer,
     engine_params_buffer: wgpu::Buffer,
     custom_params_buffer: wgpu::Buffer,
@@ -501,19 +618,20 @@ fn create_gpu_resources(
         view_formats: &[],
     };
 
-    let texture_a = device.create_texture(&texture_desc);
-    let texture_b = device.create_texture(&texture_desc);
-    let texture_c = device.create_texture(&texture_desc);
-    let texture_d = device.create_texture(&texture_desc);
-    let clip_scratch_a = device.create_texture(&texture_desc);
-    let clip_scratch_b = device.create_texture(&texture_desc);
-    let feedback_texture_a = device.create_texture(&texture_desc);
-    let feedback_texture_b = device.create_texture(&texture_desc);
+    let texture_a = RenderTexture::new(device.create_texture(&texture_desc));
+    let texture_b = RenderTexture::new(device.create_texture(&texture_desc));
+    let texture_c = RenderTexture::new(device.create_texture(&texture_desc));
+    let texture_d = RenderTexture::new(device.create_texture(&texture_desc));
+    let clip_scratch_a = RenderTexture::new(device.create_texture(&texture_desc));
+    let clip_scratch_b = RenderTexture::new(device.create_texture(&texture_desc));
+    let feedback_texture_a = RenderTexture::new(device.create_texture(&texture_desc));
+    let feedback_texture_b = RenderTexture::new(device.create_texture(&texture_desc));
     let text_scratch_texture_desc = wgpu::TextureDescriptor {
         label: Some("Text Scratch Texture"),
         ..texture_desc
     };
-    let text_scratch_texture = device.create_texture(&text_scratch_texture_desc);
+    let text_scratch_texture =
+        RenderTexture::new(device.create_texture(&text_scratch_texture_desc));
 
     // Clear feedback textures to transparent black
     {
@@ -524,7 +642,7 @@ fn create_gpu_resources(
             let _render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Clear Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &tex.create_view(&wgpu::TextureViewDescriptor::default()),
+                    view: &tex.view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
@@ -544,7 +662,7 @@ fn create_gpu_resources(
         queue.submit(Some(encoder.finish()));
     }
 
-    let transparent_texture = device.create_texture(&wgpu::TextureDescriptor {
+    let transparent_texture = RenderTexture::new(device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Transparent Asset Texture"),
         size: wgpu::Extent3d {
             width: 1,
@@ -557,10 +675,10 @@ fn create_gpu_resources(
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
-    });
+    }));
     queue.write_texture(
         wgpu::ImageCopyTexture {
-            texture: &transparent_texture,
+            texture: &transparent_texture.texture,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
@@ -648,17 +766,20 @@ fn create_gpu_resources(
 // ─── Shader pipeline compilation ──────────────────────────────────────────────
 
 struct PipelineSet {
-    compositor_pipeline: wgpu::ComputePipeline,
-    compositor_bind_group_layout: wgpu::BindGroupLayout,
-    effect_bind_group_layout: wgpu::BindGroupLayout,
-    transition_bind_group_layout: wgpu::BindGroupLayout,
-    custom_shader_pipelines: HashMap<String, wgpu::ComputePipeline>,
+    compositor_pipeline: Arc<wgpu::ComputePipeline>,
+    compositor_bind_group_layout: Arc<wgpu::BindGroupLayout>,
+    effect_bind_group_layout: Arc<wgpu::BindGroupLayout>,
+    transition_bind_group_layout: Arc<wgpu::BindGroupLayout>,
+    custom_shader_pipelines: HashMap<String, CompiledShader>,
+    /// All discoverable shader IDs (library + spec/include) so missing-shader
+    /// errors still report the complete catalog even with lazy compilation.
+    known_shader_ids: Vec<String>,
     /// Metadata extracted from the shaders compiled above, scoped to this
     /// render so concurrent jobs can't observe each other's registrations.
     registry: ShaderRegistry,
 }
 
-fn collect_wgsl_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+fn collect_wgsl_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
     if dir.exists() {
         if dir.is_file() {
             if dir.extension().is_some_and(|ext| ext == "wgsl") {
@@ -719,259 +840,210 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-/// Compiles a WGSL source string into a compute pipeline (entry point `main`)
-/// with the given pipeline layout.
+/// Compiles an already-validated WGSL source string into a compute pipeline
+/// (entry point `main`) with the given pipeline layout.
 fn compile_compute(
     device: &wgpu::Device,
     label: &str,
     source: &str,
     layout: &wgpu::PipelineLayout,
-) -> wgpu::ComputePipeline {
+) -> Arc<wgpu::ComputePipeline> {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(source.into()),
     });
-    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(label),
-        layout: Some(layout),
-        module: &module,
-        entry_point: "main",
-        cache: None,
-        compilation_options: wgpu::PipelineCompilationOptions::default(),
+    Arc::new(
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(label),
+            layout: Some(layout),
+            module: &module,
+            entry_point: "main",
+            cache: None,
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+    )
+}
+
+/// Validates a custom effect/transition WGSL source via `naga`, reflects its
+/// `CustomParams` uniform struct layout, parses any embedded metadata header,
+/// and compiles its `wgpu::ComputePipeline`.
+fn compile_shader_source(
+    gpu: &GpuState,
+    label: &str,
+    source: &str,
+    is_transition: bool,
+) -> Result<CachedLibraryShader> {
+    let module = parse_and_validate_wgsl(label, source)?;
+    let custom_binding = if is_transition { 4 } else { 3 };
+    let reflected_layout = reflect_custom_params_layout(
+        label,
+        &module,
+        custom_binding,
+        CUSTOM_PARAMS_BUFFER_SIZE as usize,
+    )?;
+
+    let mut effect_meta = None;
+    let mut transition_meta = None;
+    let mut params_meta = None;
+
+    if let Some(meta_str) = extract_transition_metadata(source) {
+        let meta: TransitionMetadata = serde_json::from_str(&meta_str).map_err(|e| {
+            RenderError::Shader(format!(
+                "Failed to parse TRANSITION_METADATA in shader '{}': {}",
+                label, e
+            ))
+        })?;
+        params_meta = Some(meta.params.clone());
+        transition_meta = Some(meta);
+    } else if let Some(meta_str) = extract_metadata(source) {
+        let meta: EffectMetadata = serde_json::from_str(&meta_str).map_err(|e| {
+            RenderError::Shader(format!(
+                "Failed to parse EFFECTS_METADATA in shader '{}': {}",
+                label, e
+            ))
+        })?;
+        params_meta = Some(meta.params.clone());
+        effect_meta = Some(meta);
+    }
+
+    let pipeline_layout = if is_transition {
+        &gpu.transition_pipeline_layout
+    } else {
+        &gpu.effect_pipeline_layout
+    };
+    let pipeline = compile_compute(&gpu.device, label, source, pipeline_layout);
+
+    Ok(CachedLibraryShader {
+        compiled: CompiledShader {
+            pipeline,
+            layout: reflected_layout,
+            params_meta,
+        },
+        effect_meta,
+        transition_meta,
     })
 }
 
-fn compile_pipelines(
-    device: &wgpu::Device,
-    spec: &RenderSpec,
-    include_paths: &[std::path::PathBuf],
-) -> Result<PipelineSet> {
-    let mut registry = ShaderRegistry::default();
-    let lib_path = get_library_path();
-    let compositor_path = lib_path.join("compositor.wgsl");
-    let compositor_shader_str = std::fs::read_to_string(&compositor_path).map_err(|e| {
-        RenderError::io(
-            format!("Failed to read compositor.wgsl from {:?}", compositor_path),
-            e,
-        )
-    })?;
-
-    // Bindings: 0 = canvas (input), 1 = clip media texture, 2 = output,
-    // 3 = CompositorParams uniform. Must match compositor.wgsl.
-    let compositor_bind_group_layout =
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Compositor Bind Group Layout"),
-            entries: &[
-                texture_entry(0),
-                texture_entry(1),
-                storage_texture_entry(2),
-                uniform_entry(3),
-            ],
-        });
-
-    let compositor_pipeline_layout =
-        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Compositor Pipeline Layout"),
-            bind_group_layouts: &[&compositor_bind_group_layout],
-            push_constant_ranges: &[],
-        });
-
-    let compositor_pipeline = compile_compute(
-        device,
-        "Compositor Pipeline",
-        &compositor_shader_str,
-        &compositor_pipeline_layout,
-    );
-
-    // Bindings: 0 = input, 1 = output, 2 = EngineParams uniform,
-    // 3 = CustomParams uniform, 4 = depth map, 5 = feedback in,
-    // 6 = feedback out, 7 = LUT atlas. Must match the effect-shader contract
-    // (see SPEC.md §7). Unused texture slots are bound to the transparent
-    // fallback texture.
-    //
-    // The LUT atlas (7) is sampled with manual trilinear interpolation via
-    // textureLoad, so no sampler is needed.
-    let effect_bind_group_layout =
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Effect Bind Group Layout"),
-            entries: &[
-                texture_entry(0),
-                storage_texture_entry(1),
-                uniform_entry(2),
-                uniform_entry(3),
-                texture_entry(4),
-                texture_entry(5),
-                storage_texture_entry(6),
-                texture_entry(7),
-            ],
-        });
-
-    let effect_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("Effect Pipeline Layout"),
-        bind_group_layouts: &[&effect_bind_group_layout],
-        push_constant_ranges: &[],
-    });
-
-    // Bindings: 0 = "from" clip texture, 1 = "to" clip texture, 2 = output,
-    // 3 = TransitionEngineParams uniform, 4 = custom params uniform. Must
-    // match the transition-shader contract.
-    let transition_bind_group_layout =
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Transition Bind Group Layout"),
-            entries: &[
-                texture_entry(0),
-                texture_entry(1),
-                storage_texture_entry(2),
-                uniform_entry(3),
-                uniform_entry(4),
-            ],
-        });
-
-    let transition_pipeline_layout =
-        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Transition Pipeline Layout"),
-            bind_group_layouts: &[&transition_bind_group_layout],
-            push_constant_ranges: &[],
-        });
-
-    // Scan default directories "library/effects/" and "library/transitions/" and --include paths
-    let mut wgsl_files = Vec::new();
-    collect_wgsl_files(&lib_path.join("effects"), &mut wgsl_files);
-    collect_wgsl_files(&lib_path.join("transitions"), &mut wgsl_files);
-    for path in include_paths {
-        collect_wgsl_files(path, &mut wgsl_files);
-    }
-
-    let mut transition_shaders = std::collections::HashSet::new();
-    for track in &spec.tracks {
-        for tr in &track.transitions {
-            if let Some(ref sh) = tr.shader {
-                transition_shaders.insert(sh.clone());
-            } else {
-                transition_shaders.insert(tr.transition_type.clone());
-            }
+fn register_shader_metadata(
+    registry: &mut ShaderRegistry,
+    shader_id: &str,
+    entry: &CachedLibraryShader,
+) {
+    if let Some(ref meta) = entry.effect_meta {
+        if meta.effect_type != shader_id {
+            let mut aliased = meta.clone();
+            aliased.effect_type = shader_id.to_string();
+            registry.register_effect(aliased);
         }
+        registry.register_effect(meta.clone());
     }
+    if let Some(ref meta) = entry.transition_meta {
+        if meta.transition_type != shader_id {
+            let mut aliased = meta.clone();
+            aliased.transition_type = shader_id.to_string();
+            registry.register_transition(aliased);
+        }
+        registry.register_transition(meta.clone());
+    }
+}
 
-    let mut custom_shader_pipelines = HashMap::new();
+/// Lazily compiles only the shaders required by `spec`, reusing per-thread
+/// cached pipelines for `compositor.wgsl` and built-in `library/` shaders.
+///
+/// Precedence when resolving a shader id:
+/// 1. Spec-declared `Asset::Shader` (compiled per-render, never shared).
+/// 2. `--include` directories/files (compiled per-render, never shared).
+/// 3. Built-in `library/effects/` and `library/transitions/` (compiled once
+///    per worker thread and cached across renders).
+fn compile_pipelines(spec: &RenderSpec, include_paths: &[PathBuf]) -> Result<PipelineSet> {
+    with_gpu_state_mut(|gpu| {
+        let mut registry = ShaderRegistry::default();
+        let lib_path = get_library_path();
+        let compositor_path = lib_path.join("compositor.wgsl");
 
-    for file_path in wgsl_files {
-        let file_stem = file_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
+        let mut cache_hits = 0usize;
+        let mut newly_compiled = 0usize;
 
-        let shader_str = match std::fs::read_to_string(&file_path) {
-            Ok(s) => s,
-            Err(e) => {
-                log::error!("Failed to read shader file {:?}: {}", file_path, e);
-                continue;
-            }
+        // 1. Compositor pipeline (cached per compositor path).
+        let compositor_pipeline = if let Some(cached) =
+            gpu.compositor_pipelines.get(&compositor_path)
+        {
+            cache_hits += 1;
+            Arc::clone(cached)
+        } else {
+            let compositor_shader_str = std::fs::read_to_string(&compositor_path).map_err(|e| {
+                RenderError::io(
+                    format!("Failed to read compositor.wgsl from {:?}", compositor_path),
+                    e,
+                )
+            })?;
+            parse_and_validate_wgsl("compositor.wgsl", &compositor_shader_str)?;
+            let pipeline = compile_compute(
+                &gpu.device,
+                "Compositor Pipeline",
+                &compositor_shader_str,
+                &gpu.compositor_pipeline_layout,
+            );
+            gpu.compositor_pipelines
+                .insert(compositor_path, Arc::clone(&pipeline));
+            newly_compiled += 1;
+            pipeline
         };
 
-        // Robust transition detection checks containing directory first, then falls back to metadata sniffing
-        let is_in_transitions_dir = file_path
-            .components()
-            .any(|c| c.as_os_str() == "transitions");
-        let is_transition = is_in_transitions_dir
-            || transition_shaders.contains(&file_stem)
-            || shader_str.contains("TransitionEngineParams")
-            || shader_str.contains("tex_to");
+        // 2. Determine exactly which custom/library shader IDs this spec uses.
+        let required_ids: HashSet<String> = spec
+            .collect_required_shader_ids()
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect();
 
-        if let Some(metadata_str) = extract_transition_metadata(&shader_str) {
-            match serde_json::from_str::<TransitionMetadata>(&metadata_str) {
-                Ok(meta) => {
-                    info!(
-                        "Loaded transition metadata: {} from {:?}",
-                        meta.transition_type, file_path
-                    );
-                    let transition_type = meta.transition_type.clone();
-                    registry.register_transition(meta);
-
-                    let pipeline = compile_compute(
-                        device,
-                        &transition_type,
-                        &shader_str,
-                        &transition_pipeline_layout,
-                    );
-                    custom_shader_pipelines.insert(transition_type, pipeline);
-                }
-                Err(e) => {
-                    log::error!(
-                        "Failed to parse transition metadata in {:?}: {}",
-                        file_path,
-                        e
-                    );
+        let mut transition_shaders: HashSet<String> = HashSet::new();
+        for track in &spec.tracks {
+            for tr in &track.transitions {
+                if let Some(ref sh) = tr.shader {
+                    transition_shaders.insert(sh.clone());
+                } else {
+                    transition_shaders.insert(tr.transition_type.clone());
                 }
             }
-        } else if let Some(metadata_str) = extract_metadata(&shader_str) {
-            match serde_json::from_str::<EffectMetadata>(&metadata_str) {
-                Ok(meta) => {
-                    info!(
-                        "Loaded effect metadata: {} from {:?}",
-                        meta.effect_type, file_path
-                    );
-                    let effect_type = meta.effect_type.clone();
-                    registry.register_effect(meta);
-
-                    let is_tr = transition_shaders.contains(&effect_type) || is_transition;
-                    let layout = if is_tr {
-                        &transition_pipeline_layout
-                    } else {
-                        &effect_pipeline_layout
-                    };
-                    let pipeline = compile_compute(device, &effect_type, &shader_str, layout);
-                    custom_shader_pipelines.insert(effect_type, pipeline);
-                }
-                Err(e) => {
-                    log::error!("Failed to parse metadata in {:?}: {}", file_path, e);
-                }
-            }
-        } else {
-            info!(
-                "Compiling shader without metadata: {} from {:?}",
-                file_stem, file_path
-            );
-            let layout = if is_transition {
-                &transition_pipeline_layout
-            } else {
-                &effect_pipeline_layout
-            };
-            let pipeline = compile_compute(device, &file_stem, &shader_str, layout);
-            custom_shader_pipelines.insert(file_stem.clone(), pipeline);
         }
-    }
 
-    // Compile spec-declared shaders
-    for (asset_id, asset) in &spec.assets {
-        if let Asset::Shader { path } = asset {
-            if !custom_shader_pipelines.contains_key(asset_id) {
+        // Index library shaders cheaply by filename stem (no file reads yet).
+        let mut library_index: HashMap<String, (PathBuf, bool)> = HashMap::new();
+        let mut lib_effect_files = Vec::new();
+        collect_wgsl_files(&lib_path.join("effects"), &mut lib_effect_files);
+        for path in lib_effect_files {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                library_index.insert(stem.to_string(), (path, false));
+            }
+        }
+        let mut lib_transition_files = Vec::new();
+        collect_wgsl_files(&lib_path.join("transitions"), &mut lib_transition_files);
+        for path in lib_transition_files {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                library_index.insert(stem.to_string(), (path, true));
+            }
+        }
+
+        let mut custom_shader_pipelines: HashMap<String, CompiledShader> = HashMap::new();
+
+        // 3a. Spec-declared `Asset::Shader` entries referenced by the spec.
+        for (asset_id, asset) in &spec.assets {
+            if let Asset::Shader { path } = asset {
+                if !required_ids.contains(asset_id) {
+                    continue;
+                }
                 let resolved_path = resolve_asset_path(path);
                 let shader_str = std::fs::read_to_string(&resolved_path).map_err(|e| {
                     RenderError::io(format!("Failed to read shader {:?}", resolved_path), e)
                 })?;
-
-                if let Some(metadata_str) = extract_transition_metadata(&shader_str) {
-                    if let Ok(meta) = serde_json::from_str::<TransitionMetadata>(&metadata_str) {
-                        registry.register_transition(meta);
-                    }
-                } else if let Some(metadata_str) = extract_metadata(&shader_str) {
-                    if let Ok(meta) = serde_json::from_str::<EffectMetadata>(&metadata_str) {
-                        registry.register_effect(meta);
-                    }
-                }
-
                 let is_tr = transition_shaders.contains(asset_id)
                     || shader_str.contains("TransitionEngineParams")
                     || shader_str.contains("tex_to");
-                let layout = if is_tr {
-                    &transition_pipeline_layout
-                } else {
-                    &effect_pipeline_layout
-                };
-                let pipeline = compile_compute(device, asset_id, &shader_str, layout);
-                custom_shader_pipelines.insert(asset_id.clone(), pipeline);
+                let entry = compile_shader_source(gpu, asset_id, &shader_str, is_tr)?;
+                register_shader_metadata(&mut registry, asset_id, &entry);
+                custom_shader_pipelines.insert(asset_id.clone(), entry.compiled);
+                newly_compiled += 1;
                 info!(
                     "Compiled spec-declared {} shader pipeline: {}",
                     if is_tr { "transition" } else { "effect" },
@@ -979,15 +1051,108 @@ fn compile_pipelines(
                 );
             }
         }
-    }
 
-    Ok(PipelineSet {
-        compositor_pipeline,
-        compositor_bind_group_layout,
-        effect_bind_group_layout,
-        transition_bind_group_layout,
-        custom_shader_pipelines,
-        registry,
+        // 3b. User `--include` shader paths (only scanned when provided).
+        if !include_paths.is_empty() {
+            let mut include_files = Vec::new();
+            for path in include_paths {
+                collect_wgsl_files(path, &mut include_files);
+            }
+            for file_path in include_files {
+                let file_stem = file_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let shader_str = match std::fs::read_to_string(&file_path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        log::error!("Failed to read include shader {:?}: {}", file_path, e);
+                        continue;
+                    }
+                };
+                let key = extract_transition_metadata(&shader_str)
+                    .and_then(|s| serde_json::from_str::<TransitionMetadata>(&s).ok())
+                    .map(|m| m.transition_type)
+                    .or_else(|| {
+                        extract_metadata(&shader_str)
+                            .and_then(|s| serde_json::from_str::<EffectMetadata>(&s).ok())
+                            .map(|m| m.effect_type)
+                    })
+                    .unwrap_or(file_stem);
+
+                if !required_ids.contains(&key) || custom_shader_pipelines.contains_key(&key) {
+                    continue;
+                }
+                let is_in_transitions_dir = file_path
+                    .components()
+                    .any(|c| c.as_os_str() == "transitions");
+                let is_tr = is_in_transitions_dir
+                    || transition_shaders.contains(&key)
+                    || shader_str.contains("TransitionEngineParams")
+                    || shader_str.contains("tex_to");
+                let entry = compile_shader_source(gpu, &key, &shader_str, is_tr)?;
+                register_shader_metadata(&mut registry, &key, &entry);
+                custom_shader_pipelines.insert(key, entry.compiled);
+                newly_compiled += 1;
+            }
+        }
+
+        // 3c. Built-in `library/` shaders (lazily compiled and cached per thread).
+        let mut sorted_required: Vec<&String> = required_ids.iter().collect();
+        sorted_required.sort();
+        for shader_id in sorted_required {
+            if custom_shader_pipelines.contains_key(shader_id) {
+                continue;
+            }
+            let Some((file_path, is_in_transitions_dir)) = library_index.get(shader_id) else {
+                continue;
+            };
+            let is_tr = *is_in_transitions_dir || transition_shaders.contains(shader_id);
+            let cache_key = (file_path.clone(), is_tr);
+
+            let entry = if let Some(cached) = gpu.library_shaders.get(&cache_key) {
+                cache_hits += 1;
+                cached.clone()
+            } else {
+                let shader_str = std::fs::read_to_string(file_path).map_err(|e| {
+                    RenderError::io(format!("Failed to read library shader {:?}", file_path), e)
+                })?;
+                let compiled_entry = compile_shader_source(gpu, shader_id, &shader_str, is_tr)?;
+                gpu.library_shaders
+                    .insert(cache_key, compiled_entry.clone());
+                newly_compiled += 1;
+                compiled_entry
+            };
+
+            register_shader_metadata(&mut registry, shader_id, &entry);
+            custom_shader_pipelines.insert(shader_id.clone(), entry.compiled);
+        }
+
+        let mut known_shader_ids: Vec<String> = library_index
+            .keys()
+            .chain(custom_shader_pipelines.keys())
+            .cloned()
+            .collect();
+        known_shader_ids.sort_unstable();
+        known_shader_ids.dedup();
+
+        info!(
+            "Prepared {} shader pipeline(s) ({} compiled, {} cached)",
+            custom_shader_pipelines.len() + 1,
+            newly_compiled,
+            cache_hits
+        );
+
+        Ok(PipelineSet {
+            compositor_pipeline,
+            compositor_bind_group_layout: Arc::clone(&gpu.compositor_bind_group_layout),
+            effect_bind_group_layout: Arc::clone(&gpu.effect_bind_group_layout),
+            transition_bind_group_layout: Arc::clone(&gpu.transition_bind_group_layout),
+            custom_shader_pipelines,
+            known_shader_ids,
+            registry,
+        })
     })
 }
 
@@ -1584,7 +1749,7 @@ pub fn render(
     // ── Pipeline compilation ─────────────────────────────────────────────
     progress(Progress::CompilingShaders);
     let pipeline_start = Instant::now();
-    let p_set = compile_pipelines(&device, &spec, &opts.include_paths)?;
+    let p_set = compile_pipelines(&spec, &opts.include_paths)?;
     let pipeline_dur = pipeline_start.elapsed();
 
     // ── Spot-check frame selection (debug mode) ──────────────────────────
@@ -1644,7 +1809,7 @@ pub fn render(
             },
             tex_size,
         );
-        gpu_textures.insert(asset_id.clone(), tex);
+        gpu_textures.insert(asset_id.clone(), RenderTexture::new(tex));
     }
     // The textures now live on the GPU; free the decoded CPU-side copies
     // (potentially hundreds of MB) instead of holding them through the loop.
@@ -1678,6 +1843,7 @@ pub fn render(
         compositor_pipeline: p_set.compositor_pipeline,
         compositor_bind_group_layout: p_set.compositor_bind_group_layout,
         custom_shader_pipelines: p_set.custom_shader_pipelines,
+        known_shader_ids: p_set.known_shader_ids,
         effect_bind_group_layout: p_set.effect_bind_group_layout,
         transition_bind_group_layout: p_set.transition_bind_group_layout,
         readback_buffer: gpu_res.readback_buffer,

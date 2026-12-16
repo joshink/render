@@ -44,14 +44,13 @@ fn compositor_shader_is_valid() {
 
 // ─── Parameter-contract conformance ─────────────────────────────────────────
 //
-// Custom params reach a shader as a uniform buffer packed in *name-sorted*
-// order: `pack_effect_params` packs metadata params sorted by target name, and
-// `pack_custom_params` (the no-metadata path) packs the spec-provided keys
-// sorted. The shader's `CustomParams` struct is the other half of that
-// contract, so for every library shader we enforce:
+// At runtime, custom params are reflected by name via `naga` (see
+// `src/shader_layout.rs`), so non-alphabetical user shaders still pack
+// accurately. For the bundled `library/` shaders we still enforce a tidy,
+// consistent house contract:
 //
-// 1. `CustomParams` fields are declared in ascending (byte-wise) name order —
-//    otherwise packed values land on the wrong fields.
+// 1. `CustomParams` fields are declared in ascending (byte-wise) name order
+//    for readability and consistency across the library.
 // 2. Every declared field is actually read by the shader body — a declared
 //    but unused param is a silent no-op for the user who sets it.
 // 3. A metadata header, when present, parses and its target names match the
