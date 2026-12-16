@@ -1558,6 +1558,50 @@ mod tests {
         assert_eq!(status.status(), 200);
     }
 
+    /// Reads a complete HTTP/1.1 request (headers + `Content-Length` body) from
+    /// a mock TCP socket so separate TCP writes for headers and body cannot
+    /// truncate the payload on loopback.
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let mut expected_total: Option<usize> = None;
+
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let header_end = pos + 4;
+                            let headers = String::from_utf8_lossy(&raw[..header_end]);
+                            let content_len = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    if name.trim().eq_ignore_ascii_case("content-length") {
+                                        value.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(header_end + content_len);
+                        }
+                    }
+                    if let Some(total) = expected_total {
+                        if raw.len() >= total {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+
     #[test]
     fn test_delete_cancels_queued_and_running_jobs_and_delivers_webhook() {
         use std::io::Write;
@@ -1568,12 +1612,10 @@ mod tests {
         let hook_addr = listener.local_addr().unwrap();
         let hook_handle = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut buf = vec![0u8; 4096];
-            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = read_http_request(&mut stream);
             let _ = stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
-            String::from_utf8_lossy(&buf[..n]).into_owned()
+            req
         });
 
         let srv = TestServer::start_with(4, None, true);
@@ -1654,8 +1696,7 @@ mod tests {
         let retry_srv = std::thread::spawn(move || {
             for attempt in 0..2 {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 2048];
-                let _ = stream.read(&mut buf);
+                let _ = read_http_request(&mut stream);
                 hits_bg.fetch_add(1, Ordering::SeqCst);
                 let resp = if attempt == 0 {
                     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"
@@ -1686,8 +1727,7 @@ mod tests {
         let hits_4xx_bg = Arc::clone(&hits_4xx);
         let srv_4xx = std::thread::spawn(move || {
             let (mut stream, _) = listener_4xx.accept().unwrap();
-            let mut buf = [0u8; 2048];
-            let _ = stream.read(&mut buf);
+            let _ = read_http_request(&mut stream);
             hits_4xx_bg.fetch_add(1, Ordering::SeqCst);
             let _ = stream.write_all(
                 b"HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad",

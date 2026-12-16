@@ -1598,6 +1598,8 @@ fn push_video_codec_args(ffmpeg_args: &mut Vec<String>, spec: &RenderSpec, forma
                     "-cq".to_string(),
                     crf.to_string(),
                 ]);
+            } else if let Some(bps) = max_bps {
+                ffmpeg_args.extend(["-b:v".to_string(), bps.to_string()]);
             }
         }
     } else {
@@ -2496,14 +2498,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         {
             assert_eq!(value_after(&hw_args, "-c:v"), Some("h264_videotoolbox"));
             assert!(value_after(&hw_args, "-q:v").is_some());
-
-            let hw_cap = minimal_spec(serde_json::json!({
-                "path": "capped.mp4",
-                "encode": { "hw": true, "max_bitrate": "8M" }
-            }));
-            let hw_cap_args = build_ffmpeg_args(&hw_cap, &[], "capped.mp4");
-            assert_eq!(value_after(&hw_cap_args, "-b:v"), Some("8000000"));
-            assert_eq!(value_after(&hw_cap_args, "-maxrate"), Some("8000000"));
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -2512,6 +2506,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             assert_eq!(value_after(&hw_args, "-b:v"), Some("0"));
             assert_eq!(value_after(&hw_args, "-cq"), Some("25"));
         }
+
+        let hw_cap = minimal_spec(serde_json::json!({
+            "path": "capped.mp4",
+            "encode": { "hw": true, "max_bitrate": "8M" }
+        }));
+        let hw_cap_args = build_ffmpeg_args(&hw_cap, &[], "capped.mp4");
+        assert_eq!(value_after(&hw_cap_args, "-b:v"), Some("8000000"));
+        assert_eq!(value_after(&hw_cap_args, "-maxrate"), Some("8000000"));
     }
 
     #[test]
