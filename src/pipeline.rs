@@ -1340,11 +1340,43 @@ fn compile_pipelines(spec: &RenderSpec, include_paths: &[PathBuf]) -> Result<Pip
 
 // ─── FFmpeg argument building ─────────────────────────────────────────────────
 
+/// Builds the per-clip FFmpeg audio filter chain:
+/// `atrim` → `asetpts` → optional `volume` → optional `afade` (in/out) →
+/// optional `adelay`.
+fn build_audio_clip_filter(input_idx: usize, clip: &ResolvedAudioClip) -> String {
+    let mut chain = format!(
+        "[{}:a]atrim={:.3}:{:.3},asetpts=PTS-STARTPTS",
+        input_idx,
+        clip.trim_start,
+        clip.trim_start + clip.duration
+    );
+    if (clip.volume - 1.0).abs() > 1e-4 {
+        chain.push_str(&format!(",volume={:.4}", clip.volume));
+    }
+    let fade_in = clip.fade_in.min(clip.duration);
+    if fade_in > 0.0005 {
+        chain.push_str(&format!(",afade=t=in:st=0:d={:.3}", fade_in));
+    }
+    let fade_out = clip.fade_out.min(clip.duration);
+    if fade_out > 0.0005 {
+        let fade_start = (clip.duration - fade_out).max(0.0);
+        chain.push_str(&format!(
+            ",afade=t=out:st={:.3}:d={:.3}",
+            fade_start, fade_out
+        ));
+    }
+    let start_ms = (clip.start.max(0.0) * 1000.0).round() as u32;
+    if start_ms > 0 {
+        chain.push_str(&format!(",adelay={}|{}", start_ms, start_ms));
+    }
+    chain
+}
+
 /// Builds the complete `ffmpeg` argument list for video encoding, including
 /// optional audio mixing via `-filter_complex`.
 fn build_ffmpeg_args(
     spec: &RenderSpec,
-    audio_clips: &[(String, f32, f32, f32)],
+    audio_clips: &[ResolvedAudioClip],
     output_path: &str,
 ) -> Vec<String> {
     let mut ffmpeg_args = vec![
@@ -1367,56 +1399,38 @@ fn build_ffmpeg_args(
     ];
 
     if !audio_clips.is_empty() {
-        for (path, _, _, _) in audio_clips {
+        for clip in audio_clips {
+            if clip.loop_audio {
+                ffmpeg_args.push("-stream_loop".to_string());
+                ffmpeg_args.push("-1".to_string());
+            }
             ffmpeg_args.push("-i".to_string());
-            ffmpeg_args.push(path.clone());
+            ffmpeg_args.push(clip.path.clone());
         }
 
         // Each clip plays [trim_start, trim_start + duration] of its source, then
-        // asetpts re-bases the trimmed segment to PTS 0 so adelay positions it at
-        // its absolute timeline start regardless of where it was cut from.
+        // asetpts re-bases the trimmed segment to PTS 0 so fades and adelay align
+        // cleanly regardless of where the source was cut.
         let mut filter_complex = String::new();
         if audio_clips.len() == 1 {
-            let (_, start, duration, trim_start) = audio_clips[0];
-            let start_ms = (start * 1000.0).round() as u32;
-            // aresample=async=1 rebases the post-adelay timestamps: a stream whose
-            // leading silence is synthesized by adelay otherwise carries a PTS gap
-            // the encoder/muxer can reject as non-monotonic. See the multi-clip arm.
-            filter_complex =
-                format!(
-                "[1:a]atrim={:.3}:{:.3},asetpts=PTS-STARTPTS,adelay={}|{},aresample=async=1[aout]",
-                trim_start, trim_start + duration, start_ms, start_ms
-            );
+            let chain = build_audio_clip_filter(1, &audio_clips[0]);
+            // aresample=async=1 rebases post-adelay timestamps so the mp4/aac
+            // muxer never sees non-monotonic DTS gaps.
+            filter_complex = format!("{chain},aresample=async=1[aout]");
         } else {
-            for (idx, (_, start, duration, trim_start)) in audio_clips.iter().enumerate() {
+            for (idx, clip) in audio_clips.iter().enumerate() {
                 let input_idx = idx + 1; // 0 is video stdin
-                let start_ms = (start * 1000.0).round() as u32;
-                filter_complex.push_str(&format!(
-                    "[{}:a]atrim={:.3}:{:.3},asetpts=PTS-STARTPTS,adelay={}|{}[a{}];",
-                    input_idx,
-                    trim_start,
-                    trim_start + duration,
-                    start_ms,
-                    start_ms,
-                    input_idx
-                ));
+                let chain = build_audio_clip_filter(input_idx, clip);
+                filter_complex.push_str(&format!("{chain}[a{input_idx}];"));
             }
             for idx in 0..audio_clips.len() {
                 filter_complex.push_str(&format!("[a{}]", idx + 1));
             }
-            // normalize=0 keeps each input at unity gain. Without it, amix
-            // divides every input's volume by the number of inputs, so mixing
-            // N clips would silently attenuate each to 1/N of its level.
-            //
-            // aresample=async=1 then rewrites the mix's output timestamps. amix of
-            // adelay-shifted inputs (the common case here: sequential narration
-            // clips each delayed to its absolute timeline start) emits a leading
-            // run of packets with garbage (~i64::MAX) DTS, which the mp4/aac muxer
-            // rejects as "non monotonically increasing dts" and aborts the encode —
-            // surfacing upstream as a broken pipe on the raw-frame writer. The
-            // resample regenerates a clean, monotonic PTS without moving any clip.
+            // normalize=0 preserves each clip's explicit volume (without dividing
+            // by N), alimiter prevents harsh digital clipping when loud clips
+            // overlap, and aresample=async=1 keeps muxer timestamps monotonic.
             filter_complex.push_str(&format!(
-                "amix=inputs={}:normalize=0,aresample=async=1[aout]",
+                "amix=inputs={}:normalize=0,alimiter=limit=0.98:attack=5:release=50,aresample=async=1[aout]",
                 audio_clips.len()
             ));
         }
@@ -2155,6 +2169,52 @@ mod tests {
             .params
             .iter()
             .any(|p| p.name == "intensity" && p.wgsl_type == "f32"));
+    }
+
+    #[test]
+    fn ffmpeg_args_build_audio_volume_fades_loop_and_limiter() {
+        let spec = minimal_spec(serde_json::json!("out.mp4"));
+        let clips = vec![
+            ResolvedAudioClip {
+                path: "bgm.m4a".to_string(),
+                start: 0.0,
+                duration: 6.0,
+                trim_start: 0.5,
+                volume: 0.5,
+                fade_in: 0.8,
+                fade_out: 1.0,
+                loop_audio: true,
+            },
+            ResolvedAudioClip {
+                path: "sfx.m4a".to_string(),
+                start: 2.0,
+                duration: 1.5,
+                trim_start: 0.0,
+                volume: 1.0,
+                fade_in: 0.0,
+                fade_out: 0.2,
+                loop_audio: false,
+            },
+        ];
+        let args = build_ffmpeg_args(&spec, &clips, "out.mp4");
+        // First clip loops before `-i bgm.m4a`.
+        let bgm_idx = args.iter().position(|a| a == "bgm.m4a").unwrap();
+        assert_eq!(args[bgm_idx - 3], "-stream_loop");
+        assert_eq!(args[bgm_idx - 2], "-1");
+
+        let fc_idx = args.iter().position(|a| a == "-filter_complex").unwrap();
+        let fc = &args[fc_idx + 1];
+        assert!(fc.contains("volume=0.5000"), "missing volume: {fc}");
+        assert!(
+            fc.contains("afade=t=in:st=0:d=0.800"),
+            "missing fade_in: {fc}"
+        );
+        assert!(
+            fc.contains("afade=t=out:st=5.000:d=1.000"),
+            "missing fade_out: {fc}"
+        );
+        assert!(fc.contains("adelay=2000|2000"), "missing adelay: {fc}");
+        assert!(fc.contains("alimiter=limit=0.98"), "missing alimiter: {fc}");
     }
 
     #[test]

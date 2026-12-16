@@ -256,9 +256,14 @@ Presets may nest up to depth 5; cycles and deeper nesting fail validation.
 | :--- | :--- | :--- | :--- | :--- |
 | `id` | string | yes | — | Audio track id. |
 | `start` | float | no | `0.0` | Track start offset in seconds. |
-| `clips` | object[] | yes | — | `{ id, asset, duration, offset?, trim_start? }`; `asset` must be `audio` or `video`. |
+| `volume` | float | no | `1.0` | Track-wide linear gain multiplier (`>= 0.0`). |
+| `clips` | object[] | yes | — | `{ id, asset, duration, offset?, trim_start?, volume?, fade_in?, fade_out?, loop? }`; `asset` must be `audio` or `video`. |
 
-Audio mixes at unity gain via FFmpeg (no automatic attenuation).
+Per-clip audio controls: `volume` (default `1.0`, multiplied by `track.volume`),
+`fade_in` / `fade_out` (seconds, default `0.0`), and `loop` (bool, default
+`false`, loops source audio to fill `duration`). Multi-clip mixes preserve
+explicit levels (`normalize=0`) and apply a soft brickwall limiter
+(`alimiter=limit=0.98`) to prevent digital clipping.
 
 ### 3.12 Text
 

@@ -674,6 +674,9 @@ fn build_audio_track(node: &KdlNode) -> Result<Value, String> {
     if let Some(start) = property(node, "start") {
         m.insert("start".into(), value_to_json(start));
     }
+    if let Some(volume) = property(node, "volume") {
+        m.insert("volume".into(), value_to_json(volume));
+    }
     let mut clips: Vec<Value> = Vec::new();
     if let Some(children) = node.children() {
         for c in children.nodes() {

@@ -360,12 +360,18 @@ pub struct Track {
     pub transitions: Vec<Transition>,
 }
 
+fn default_audio_volume() -> f32 {
+    1.0
+}
+
 /// An audio track containing an ordered sequence of audio clips.
 #[derive(Deserialize, Debug, Clone)]
 pub struct AudioTrack {
     pub id: String,
     #[serde(default)]
     pub start: f32,
+    #[serde(default = "default_audio_volume")]
+    pub volume: f32,
     pub clips: Vec<AudioClip>,
 }
 
@@ -379,6 +385,27 @@ pub struct AudioClip {
     pub offset: f32,
     #[serde(default)]
     pub trim_start: f32,
+    #[serde(default = "default_audio_volume")]
+    pub volume: f32,
+    #[serde(default)]
+    pub fade_in: f32,
+    #[serde(default)]
+    pub fade_out: f32,
+    #[serde(rename = "loop", default)]
+    pub loop_audio: bool,
+}
+
+/// Resolved audio clip ready for FFmpeg filtergraph generation.
+#[derive(Debug, Clone)]
+pub struct ResolvedAudioClip {
+    pub path: String,
+    pub start: f32,
+    pub duration: f32,
+    pub trim_start: f32,
+    pub volume: f32,
+    pub fade_in: f32,
+    pub fade_out: f32,
+    pub loop_audio: bool,
 }
 
 /// Discriminant for the kind of content a clip renders.
@@ -808,11 +835,35 @@ impl RenderSpec {
 
         if let Some(audio_tracks) = &self.audio_tracks {
             for track in audio_tracks {
+                if !track.volume.is_finite() || track.volume < 0.0 {
+                    errors.push(format!(
+                        "audio track '{}': volume must be finite and non-negative, got {}",
+                        track.id, track.volume
+                    ));
+                }
                 for clip in &track.clips {
                     if !clip.duration.is_finite() || clip.duration <= 0.0 {
                         errors.push(format!(
                             "audio track '{}', clip '{}': duration must be finite and positive, got {}",
                             track.id, clip.id, clip.duration
+                        ));
+                    }
+                    if !clip.volume.is_finite() || clip.volume < 0.0 {
+                        errors.push(format!(
+                            "audio track '{}', clip '{}': volume must be finite and non-negative, got {}",
+                            track.id, clip.id, clip.volume
+                        ));
+                    }
+                    if !clip.fade_in.is_finite() || clip.fade_in < 0.0 {
+                        errors.push(format!(
+                            "audio track '{}', clip '{}': fade_in must be finite and non-negative, got {}",
+                            track.id, clip.id, clip.fade_in
+                        ));
+                    }
+                    if !clip.fade_out.is_finite() || clip.fade_out < 0.0 {
+                        errors.push(format!(
+                            "audio track '{}', clip '{}': fade_out must be finite and non-negative, got {}",
+                            track.id, clip.id, clip.fade_out
                         ));
                     }
                     match self.assets.get(&clip.asset) {
@@ -1160,7 +1211,7 @@ impl RenderSpec {
         None
     }
 
-    pub fn get_audio_clips(&self) -> Vec<(String, f32, f32, f32)> {
+    pub fn get_audio_clips(&self) -> Vec<ResolvedAudioClip> {
         let mut list = Vec::new();
         if let Some(ref tracks) = self.audio_tracks {
             for track in tracks {
@@ -1169,12 +1220,16 @@ impl RenderSpec {
                     let absolute_start = start_times[idx];
                     match self.assets.get(&clip.asset) {
                         Some(Asset::Audio { path }) | Some(Asset::Video { path }) => {
-                            list.push((
-                                path.clone(),
-                                absolute_start,
-                                clip.duration,
-                                clip.trim_start,
-                            ));
+                            list.push(ResolvedAudioClip {
+                                path: path.clone(),
+                                start: absolute_start,
+                                duration: clip.duration,
+                                trim_start: clip.trim_start,
+                                volume: (track.volume * clip.volume).max(0.0),
+                                fade_in: clip.fade_in.max(0.0),
+                                fade_out: clip.fade_out.max(0.0),
+                                loop_audio: clip.loop_audio,
+                            });
                         }
                         Some(_) => log::warn!(
                             "Audio clip '{}' references asset '{}', which is not audio or video; skipping it",
@@ -1702,5 +1757,27 @@ mod validation_tests {
             (evaluated - 12.0).abs() < 1e-4,
             "expected $x + $x_scale = 12.0, got {evaluated} from {factor}"
         );
+    }
+
+    #[test]
+    fn negative_audio_volume_and_fades_fail_validation() {
+        let mut json = base_spec(serde_json::json!([]));
+        json["assets"]["bgm"] = serde_json::json!({ "type": "audio", "path": "a.m4a" });
+        json["audio_tracks"] = serde_json::json!([{
+            "id": "t1",
+            "volume": -0.5,
+            "clips": [{
+                "id": "a1",
+                "asset": "bgm",
+                "duration": 2.0,
+                "volume": -1.0,
+                "fade_in": -0.2,
+                "fade_out": -0.1
+            }]
+        }]);
+        let err = spec_from(json).validate().unwrap_err().to_string();
+        assert!(err.contains("volume"), "{err}");
+        assert!(err.contains("fade_in"), "{err}");
+        assert!(err.contains("fade_out"), "{err}");
     }
 }

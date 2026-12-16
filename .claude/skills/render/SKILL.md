@@ -110,7 +110,9 @@ pow min max clamp`.
   (`f32`, `i32`, `u32`, `vec2/3/4<f32>`). Struct fields may be in any order;
   omitted params get metadata defaults or `0.0`. Invalid WGSL returns a shader
   error before GPU compilation (`SPEC.md` §7).
-- **Audio gain**: mixes at unity gain with no automatic attenuation.
+- **Audio controls**: `audio_track` accepts `volume`; audio `clip` accepts
+  `volume`, `fade_in`, `fade_out`, and `loop`. Multi-clip mixes apply a soft
+  limiter (`alimiter`) so overlapping clips don't clip.
 
 ## Server Mode
 

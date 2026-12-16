@@ -196,8 +196,8 @@ track "t" {
 ```kdl
 audio "music" path="track.mp3"
 
-audio_track "bgm" start=0.0 {
-    clip "m1" asset="music" dur=8.0 trim_start=2.0
+audio_track "bgm" start=0.0 volume=0.8 {
+    clip "m1" asset="music" dur=8.0 trim_start=2.0 fade_in=0.5 fade_out=1.0 loop=#true
 }
 
 preset "Dreamy Glow" {

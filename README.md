@@ -281,14 +281,15 @@ track "main" {
 
 ### Audio mixing
 
-Parallel `audio_tracks` with `trim_start` and per-clip offsets, muxed via
-FFmpeg at unity gain.
+Parallel `audio_tracks` with per-track/clip `volume`, `fade_in`, `fade_out`,
+`loop`, `trim_start`, per-clip offsets, and soft brickwall limiting on multi-clip
+mixes via FFmpeg.
 
 ```kdl
 audio "bgm" path="music.mp3"
 
-audio_track "music" start=0.0 {
-    clip "intro" asset="bgm" dur=5.0 trim_start=2.0
+audio_track "music" start=0.0 volume=0.8 {
+    clip "intro" asset="bgm" dur=5.0 trim_start=2.0 fade_in=0.5 fade_out=0.8 loop=#true
 }
 ```
 

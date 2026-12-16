@@ -1340,3 +1340,60 @@ fn test_still_time_renders_arbitrary_timestamp() {
 
     let _ = std::fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn test_audio_controls_volume_fades_loop_and_limiter_encode() {
+    let out_dir = std::env::temp_dir().join(format!("render_audio_ctrl_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let out_mp4 = out_dir.join("audio_mix.mp4");
+    let spec = render::pipeline::finalize_spec(serde_json::json!({
+        "version": "1.0",
+        "output": out_mp4.to_string_lossy(),
+        "composition": { "width": 64, "height": 64, "fps": 15, "duration": 2.0 },
+        "assets": {
+            "tone": { "type": "audio", "path": "tests/fixtures/tone.m4a" }
+        },
+        "tracks": [{
+            "id": "bg",
+            "clips": [{
+                "id": "c1",
+                "type": "solid",
+                "duration": 2.0,
+                "solid_params": { "color": [0.1, 0.2, 0.3, 1.0] }
+            }]
+        }],
+        "audio_tracks": [
+            {
+                "id": "bed",
+                "volume": 0.6,
+                "clips": [{
+                    "id": "bed1",
+                    "asset": "tone",
+                    "duration": 2.0,
+                    "volume": 0.8,
+                    "fade_in": 0.3,
+                    "fade_out": 0.4,
+                    "loop": true
+                }]
+            },
+            {
+                "id": "accent",
+                "clips": [{
+                    "id": "hit1",
+                    "asset": "tone",
+                    "offset": 0.5,
+                    "duration": 0.8,
+                    "volume": 1.2,
+                    "fade_out": 0.2
+                }]
+            }
+        ]
+    }))
+    .unwrap();
+
+    render::pipeline::render(spec, &render::pipeline::RenderOptions::default(), &|_| {}).unwrap();
+    assert_has_audio_stream(&out_mp4);
+
+    let _ = std::fs::remove_dir_all(&out_dir);
+}
