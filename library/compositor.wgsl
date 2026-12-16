@@ -28,7 +28,7 @@ struct CompositorParams {
     blend_mode: u32,
     grayscale: u32,
     brightness: f32,
-    padding1: u32,
+    corner_radius: f32,
     padding2: u32,
     solid_color: vec4<f32>,
 }
@@ -283,7 +283,25 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             fg_color = vec4<f32>(gray, gray, gray, fg_color.a);
         }
 
-        fg_color = vec4<f32>(fg_color.rgb * params.brightness, fg_color.a * params.opacity);
+        // Optional anti-aliased rounded-rectangle mask in scaled output-pixel space.
+        var corner_mask = 1.0;
+        if (params.corner_radius > 0.0) {
+            let half_px = vec2<f32>(clip_width, clip_height) * 0.5 * abs(params.scale);
+            let p_center = (vec2<f32>(id.xy) + vec2<f32>(0.5, 0.5)) - params.position;
+            let p_px = vec2<f32>(
+                p_center.x * cos_r - p_center.y * sin_r,
+                p_center.x * sin_r + p_center.y * cos_r
+            );
+            let r = min(params.corner_radius, min(half_px.x, half_px.y));
+            let q = abs(p_px) - (half_px - vec2<f32>(r, r));
+            let dist = length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
+            corner_mask = 1.0 - smoothstep(-0.5, 0.5, dist);
+        }
+
+        fg_color = vec4<f32>(
+            fg_color.rgb * params.brightness,
+            fg_color.a * params.opacity * corner_mask
+        );
 
         let blended_color = blend_colors(bg_color, fg_color, params.blend_mode);
         textureStore(output_tex, coords, blended_color);

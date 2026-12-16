@@ -78,11 +78,24 @@ impl Easing {
     }
 }
 
-/// Maps a normalised progress `t` ∈ `[0, 1]` through a named easing curve.
-/// Recognises the documented set (`linear`, `ease_in`, `ease_out`,
-/// `ease_in_out`); unknown names fall back to linear.
+/// Maps a normalised progress `t` ∈ `[0, 1]` through a named easing curve or
+/// CSS `cubic-bezier(x1, y1, x2, y2)` string. Unknown names fall back to linear.
 pub fn apply_named_easing(t: f32, easing: &str) -> f32 {
-    match easing.to_ascii_lowercase().as_str() {
+    let trimmed = easing.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(inner) = lower
+        .strip_prefix("cubic-bezier(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let nums: Vec<f32> = inner
+            .split(',')
+            .filter_map(|p| p.trim().parse::<f32>().ok())
+            .collect();
+        if nums.len() == 4 {
+            return cubic_bezier_ease(t, nums[0], nums[1], nums[2], nums[3]);
+        }
+    }
+    match lower.as_str() {
         "ease_in" | "ease-in" => t * t,
         "ease_out" | "ease-out" => t * (2.0 - t),
         "ease_in_out" | "ease-in-out" => t * t * (3.0 - 2.0 * t),
@@ -675,6 +688,17 @@ mod tests {
         assert!(
             approx(v, 5.0),
             "linear bezier at midpoint should be 5.0, got {v}"
+        );
+
+        let kf_css = serde_json::json!([
+            { "time": 0.0, "value": 0.0, "easing": "cubic-bezier(0.22, 1.0, 0.36, 1.0)" },
+            { "time": 1.0, "value": 10.0 }
+        ]);
+        let v_css = evaluate_float(&kf_css, ctx, 0.0);
+        let expected = cubic_bezier_ease(0.5, 0.22, 1.0, 0.36, 1.0) * 10.0;
+        assert!(
+            approx(v_css, expected) && v_css > 7.5,
+            "ease-out cubic-bezier string should match numeric bezier (got {v_css}, expected {expected})"
         );
     }
 

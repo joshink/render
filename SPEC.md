@@ -205,6 +205,7 @@ overlapping layers on higher-indexed tracks.
 | `transform` | [Transform](#313-transform) | no | — | Position, scale, rotation, opacity. |
 | `effects` | [Effect](#38-effects)[] | no | `[]` | Post-processing chain applied in clip space. |
 | `blend_mode` | enum | no | `"normal"` | Compositing blend mode (§3.7). |
+| `corner_radius` | Dynamic | no | `0.0` | Anti-aliased rounded-corner radius in output pixels. |
 | `shader` | string | no | — | Shader id for `effect` clips. |
 | `preset` | string | no | — | Preset name for `effect` clips. |
 | `params` | map | no | — | Parameters for an `effect` clip's `shader` / `preset`. |
@@ -272,23 +273,30 @@ explicit levels (`normalize=0`) and apply a soft brickwall limiter
 `entrance` and `exit` transitions.
 
 Simple mode fields: `text` (string), `font` (font asset id), `font_size`
-(Dynamic, default `16`), `color` (`[r, g, b, a]`, default white), `axes`
-(map of 4-char OpenType variation tags like `"wght"` to Dynamic values).
+(Dynamic, default `16`), `color` (`[r, g, b, a]`, default white), `shadow_color`
+(Dynamic `[r, g, b, a]`), `shadow_offset` (Dynamic `[dx, dy]`, default `[0, 4]`),
+`axes` (map of 4-char OpenType variation tags like `"wght"` to Dynamic values).
 
 #### 3.12a Layout Nodes
 
 | Field | Type | Description |
 | :--- | :--- | :--- |
-| `type` (alias `kind`) | string | `vstack`, `hstack`, `zstack`, `spacer`, or `text`. |
-| `children` | LayoutNode[] | Child nodes for stacks. |
+| `type` (alias `kind`) | string | `vstack`, `hstack`, `zstack`, `box` (alias `rect`), `spacer`, or `text`. |
+| `children` | LayoutNode[] | Child nodes for stacks and `box`/`rect`. |
 | `spacing` | Dynamic | Gap between children (stacks). |
 | `alignment` | string | `left`, `center`, `right`, `top`, `bottom`, `top_left`, `top_right`, `bottom_left`, `bottom_right` (case-insensitive; hyphen or underscore). |
 | `padding` | Dynamic | `[top, right, bottom, left]`, `[v, h]`, or scalar. |
 | `size` | Dynamic | Fixed extent for `spacer` (omit for flexible spacer). |
+| `width` / `height` | Dynamic | Optional explicit dimensions for `box`/`rect`. |
+| `background` | Dynamic | `[r, g, b, a]` background fill (any layout node). |
+| `corner_radius` | Dynamic | Anti-aliased corner radius in pixels (any layout node). |
+| `border_width` / `border_color` | Dynamic | Optional inner border thickness (px) and `[r, g, b, a]` color. |
 | `text` | Dynamic | String content for `text` node. |
 | `font` | string | Font asset id. |
 | `font_size` | Dynamic | Type size in pixels. |
 | `color` | Dynamic | `[r, g, b, a]` in `0.0–1.0`. |
+| `shadow_color` | Dynamic | Optional `[r, g, b, a]` drop shadow rendered behind glyphs. |
+| `shadow_offset` | Dynamic | `[dx, dy]` drop-shadow pixel offset (default `[0, 4]`). |
 | `axes` | map<string, Dynamic> | OpenType variation axes. |
 
 #### 3.12b Text Transitions
@@ -335,8 +343,8 @@ All fields are dynamic:
 
 ### 4.2 Easing
 
-Accepts a named curve or a CSS cubic-bezier array `[x1, y1, x2, y2]` (endpoints
-`(0,0)` and `(1,1)`):
+Accepts a named curve, a CSS `"cubic-bezier(x1, y1, x2, y2)"` string, or a
+numeric array `[x1, y1, x2, y2]` (endpoints `(0,0)` and `(1,1)`):
 
 | Name | Curve |
 | :--- | :--- |

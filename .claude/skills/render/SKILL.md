@@ -113,6 +113,10 @@ pow min max clamp`.
 - **Audio controls**: `audio_track` accepts `volume`; audio `clip` accepts
   `volume`, `fade_in`, `fade_out`, and `loop`. Multi-clip mixes apply a soft
   limiter (`alimiter`) so overlapping clips don't clip.
+- **Motion-graphics primitives**: clips accept dynamic `corner_radius`; layout
+  trees support `box`/`rect` containers plus `background`/`bg`, `corner_radius`,
+  `border_width`, `border_color` on any layout node, `shadow_color`/
+  `shadow_offset` on text, and `cubic-bezier(x1, y1, x2, y2)` easing strings.
 
 ## Server Mode
 

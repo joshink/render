@@ -1,6 +1,7 @@
 use crate::config::LayoutNode;
 use crate::eval::{
-    evaluate_float, evaluate_padding, evaluate_scale_vec2, evaluate_vec4, EvalContext,
+    evaluate_float, evaluate_padding, evaluate_scale_vec2, evaluate_vec2, evaluate_vec4,
+    EvalContext,
 };
 use std::collections::HashMap;
 
@@ -44,10 +45,28 @@ impl Alignment {
     }
 }
 
+/// Optional box-model painting style (rounded background fill and inner border).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BoxStyle {
+    pub background: Option<[f32; 4]>,
+    pub corner_radius: f32,
+    pub border_width: f32,
+    pub border_color: Option<[f32; 4]>,
+}
+
+impl BoxStyle {
+    fn has_paint(&self) -> bool {
+        let has_fill = self.background.is_some_and(|c| c[3] > 0.0);
+        let has_border = self.border_width > 0.0 && self.border_color.is_some_and(|c| c[3] > 0.0);
+        has_fill || has_border
+    }
+}
+
 /// Fully evaluated layout tree for a specific frame time.
 pub struct ResolvedNode {
     pub r#type: ResolvedNodeType,
     pub padding: [f32; 4],   // [top, right, bottom, left]
+    pub style: BoxStyle,     // optional background/border styling
     pub frame: Rect,         // calculated outer rect (x, y, width, height) relative to parent
     pub measured_size: Size, // preferred outer size of this node
 }
@@ -67,6 +86,12 @@ pub enum ResolvedNodeType {
         alignment: Alignment,
         children: Vec<ResolvedNode>,
     },
+    Box {
+        width: Option<f32>,
+        height: Option<f32>,
+        alignment: Alignment,
+        children: Vec<ResolvedNode>,
+    },
     Spacer {
         size: Option<f32>,
     },
@@ -74,6 +99,8 @@ pub enum ResolvedNodeType {
         font: String,
         font_size: f32,
         color: [f32; 4],
+        shadow_color: Option<[f32; 4]>,
+        shadow_offset: [f32; 2],
         axes: HashMap<String, f32>,
         alignment: Alignment,
         lines: Vec<String>, // pre-calculated wrapped lines
@@ -171,6 +198,27 @@ pub fn resolve_layout_node(node: &LayoutNode, ctx: EvalContext) -> ResolvedNode 
         .map(|v| evaluate_padding(v, ctx, [0.0, 0.0, 0.0, 0.0]))
         .unwrap_or([0.0, 0.0, 0.0, 0.0]);
 
+    let style = BoxStyle {
+        background: node
+            .background
+            .as_ref()
+            .map(|v| evaluate_vec4(v, ctx, [0.0, 0.0, 0.0, 0.0])),
+        corner_radius: node
+            .corner_radius
+            .as_ref()
+            .map(|v| evaluate_float(v, ctx, 0.0).max(0.0))
+            .unwrap_or(0.0),
+        border_width: node
+            .border_width
+            .as_ref()
+            .map(|v| evaluate_float(v, ctx, 0.0).max(0.0))
+            .unwrap_or(0.0),
+        border_color: node
+            .border_color
+            .as_ref()
+            .map(|v| evaluate_vec4(v, ctx, [1.0, 1.0, 1.0, 1.0])),
+    };
+
     let node_type_lower = node.r#type.to_ascii_lowercase();
     let resolved_type = match node_type_lower.as_str() {
         "vstack" => {
@@ -221,6 +269,28 @@ pub fn resolve_layout_node(node: &LayoutNode, ctx: EvalContext) -> ResolvedNode 
                 children,
             }
         }
+        "box" | "rect" => {
+            let width = node
+                .width
+                .as_ref()
+                .map(|v| evaluate_float(v, ctx, 0.0).max(0.0));
+            let height = node
+                .height
+                .as_ref()
+                .map(|v| evaluate_float(v, ctx, 0.0).max(0.0));
+            let alignment = node
+                .alignment
+                .as_deref()
+                .map(|s| Alignment::from_str_or(s, Alignment::Center))
+                .unwrap_or(Alignment::Center);
+            let children = resolve_children(node, ctx);
+            ResolvedNodeType::Box {
+                width,
+                height,
+                alignment,
+                children,
+            }
+        }
         "spacer" => {
             let size = node.size.as_ref().map(|v| evaluate_float(v, ctx, 0.0));
             ResolvedNodeType::Spacer { size }
@@ -242,6 +312,15 @@ pub fn resolve_layout_node(node: &LayoutNode, ctx: EvalContext) -> ResolvedNode 
                 .as_ref()
                 .map(|v| evaluate_vec4(v, ctx, [1.0, 1.0, 1.0, 1.0]))
                 .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+            let shadow_color = node
+                .shadow_color
+                .as_ref()
+                .map(|v| evaluate_vec4(v, ctx, [0.0, 0.0, 0.0, 0.0]));
+            let shadow_offset = node
+                .shadow_offset
+                .as_ref()
+                .map(|v| evaluate_vec2(v, ctx, [0.0, 4.0]))
+                .unwrap_or([0.0, 4.0]);
 
             let mut resolved_axes = HashMap::new();
             if let Some(ref axes_map) = node.axes {
@@ -260,6 +339,8 @@ pub fn resolve_layout_node(node: &LayoutNode, ctx: EvalContext) -> ResolvedNode 
                 font,
                 font_size,
                 color,
+                shadow_color,
+                shadow_offset,
                 axes: resolved_axes,
                 alignment,
                 lines: if text_str.is_empty() {
@@ -284,6 +365,7 @@ pub fn resolve_layout_node(node: &LayoutNode, ctx: EvalContext) -> ResolvedNode 
     ResolvedNode {
         r#type: resolved_type,
         padding,
+        style,
         frame: Rect::default(),
         measured_size: Size::default(),
     }
@@ -411,6 +493,30 @@ impl ResolvedNode {
                     height: v_max + v_pad,
                 }
             }
+            ResolvedNodeType::Box {
+                width,
+                height,
+                children,
+                ..
+            } => {
+                let inner_max_w = width
+                    .map(|w| (w - h_pad).max(0.0).min(content_max_w))
+                    .unwrap_or(content_max_w);
+                let inner_max_h = height
+                    .map(|h| (h - v_pad).max(0.0).min(content_max_h))
+                    .unwrap_or(content_max_h);
+                let mut h_max = 0.0f32;
+                let mut v_max = 0.0f32;
+                for child in children {
+                    let child_size = child.measure(inner_max_w, inner_max_h, font_assets);
+                    h_max = h_max.max(child_size.width);
+                    v_max = v_max.max(child_size.height);
+                }
+                Size {
+                    width: width.unwrap_or(h_max + h_pad),
+                    height: height.unwrap_or(v_max + v_pad),
+                }
+            }
         };
 
         self.measured_size = size;
@@ -534,6 +640,11 @@ impl ResolvedNode {
             ResolvedNodeType::ZStack {
                 alignment,
                 children,
+            }
+            | ResolvedNodeType::Box {
+                alignment,
+                children,
+                ..
             } => {
                 for child in children {
                     let child_w = child.measured_size.width.min(content_w);
@@ -601,11 +712,16 @@ impl ResolvedNode {
     }
 
     fn rasterize_rec(&self, dest: &mut image::RgbaImage, state: &mut RasterizeState) {
+        if self.style.has_paint() {
+            rasterize_rounded_box(dest, self.frame, &self.style);
+        }
+
         match &self.r#type {
             ResolvedNodeType::Spacer { .. } => {}
             ResolvedNodeType::VStack { children, .. }
             | ResolvedNodeType::HStack { children, .. }
-            | ResolvedNodeType::ZStack { children, .. } => {
+            | ResolvedNodeType::ZStack { children, .. }
+            | ResolvedNodeType::Box { children, .. } => {
                 for child in children {
                     child.rasterize_rec(dest, state);
                 }
@@ -614,6 +730,8 @@ impl ResolvedNode {
                 font: font_id,
                 font_size,
                 color,
+                shadow_color,
+                shadow_offset,
                 axes,
                 alignment,
                 lines,
@@ -668,6 +786,9 @@ impl ResolvedNode {
                 let cx = self.frame.x + self.padding[3];
                 let cy = self.frame.y + self.padding[0];
                 let cw = self.frame.width - (self.padding[1] + self.padding[3]);
+
+                let active_shadow = shadow_color.filter(|sc| sc[3] > 0.0);
+                let mut draw_queue: Vec<(u16, GlyphTransform, f32)> = Vec::new();
 
                 for (line_idx, line_str) in lines.iter().enumerate() {
                     let current_line_idx = state.line_index;
@@ -773,31 +894,44 @@ impl ResolvedNode {
                             alpha_factor *= 1.0 + p_exit * (op - 1.0);
                         }
 
-                        let alpha = alpha_factor * color[3];
-
-                        if alpha <= 0.0 {
-                            pen_x += advance;
-                            continue;
+                        if alpha_factor > 0.0 {
+                            draw_queue.push((
+                                gid,
+                                GlyphTransform {
+                                    pen_x,
+                                    line_y,
+                                    alpha: alpha_factor * color[3],
+                                    dx,
+                                    dy,
+                                    sx,
+                                    sy,
+                                    rot,
+                                },
+                                alpha_factor,
+                            ));
                         }
 
-                        rasterize_glyph(
-                            gid,
-                            GlyphTransform {
-                                pen_x,
-                                line_y,
-                                alpha,
-                                dx,
-                                dy,
-                                sx,
-                                sy,
-                                rot,
-                            },
-                            color,
-                            &mut scaler,
-                            dest,
-                        );
-
                         pen_x += advance;
+                    }
+                }
+
+                // Draw all shadows behind the foreground glyphs so no letter's
+                // shadow can paint over an earlier letter's fill.
+                if let Some(sc) = active_shadow {
+                    for &(gid, mut xform, alpha_factor) in &draw_queue {
+                        let shadow_alpha = alpha_factor * sc[3];
+                        if shadow_alpha > 0.0 {
+                            xform.dx += shadow_offset[0];
+                            xform.dy += shadow_offset[1];
+                            xform.alpha = shadow_alpha;
+                            rasterize_glyph(gid, xform, &sc, true, &mut scaler, dest);
+                        }
+                    }
+                }
+
+                for &(gid, xform, _) in &draw_queue {
+                    if xform.alpha > 0.0 {
+                        rasterize_glyph(gid, xform, color, false, &mut scaler, dest);
                     }
                 }
             }
@@ -821,10 +955,117 @@ struct GlyphTransform {
     rot: f32,
 }
 
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Rasterizes an anti-aliased rounded rectangle with optional fill and inner
+/// border directly into `dest` using straight-alpha Porter-Duff source-over.
+fn rasterize_rounded_box(dest: &mut image::RgbaImage, frame: Rect, style: &BoxStyle) {
+    if frame.width <= 0.0 || frame.height <= 0.0 {
+        return;
+    }
+    let fill = style.background.filter(|c| c[3] > 0.0);
+    let border = if style.border_width > 0.0 {
+        style.border_color.filter(|c| c[3] > 0.0)
+    } else {
+        None
+    };
+    if fill.is_none() && border.is_none() {
+        return;
+    }
+
+    let dest_w = dest.width() as i32;
+    let dest_h = dest.height() as i32;
+    let start_x = ((frame.x - 1.0).floor() as i32).clamp(0, dest_w);
+    let end_x = ((frame.x + frame.width + 1.0).ceil() as i32).clamp(0, dest_w);
+    let start_y = ((frame.y - 1.0).floor() as i32).clamp(0, dest_h);
+    let end_y = ((frame.y + frame.height + 1.0).ceil() as i32).clamp(0, dest_h);
+
+    let hx = frame.width * 0.5;
+    let hy = frame.height * 0.5;
+    let cx = frame.x + hx;
+    let cy = frame.y + hy;
+    let r = style.corner_radius.min(hx).min(hy).max(0.0);
+    let bw = style.border_width.min(hx).min(hy).max(0.0);
+
+    let f_pm = fill
+        .map(|c| [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]])
+        .unwrap_or([0.0; 4]);
+    let b_over_f_pm = match border {
+        Some(b) => {
+            let inv = 1.0 - b[3];
+            [
+                b[0] * b[3] + f_pm[0] * inv,
+                b[1] * b[3] + f_pm[1] * inv,
+                b[2] * b[3] + f_pm[2] * inv,
+                b[3] + f_pm[3] * inv,
+            ]
+        }
+        None => f_pm,
+    };
+
+    for py in start_y..end_y {
+        let dy = (py as f32 + 0.5 - cy).abs() - (hy - r);
+        for px in start_x..end_x {
+            let dx = (px as f32 + 0.5 - cx).abs() - (hx - r);
+            let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+            let outer_cov = 1.0 - smoothstep(-0.5, 0.5, dist);
+            if outer_cov <= 0.0 {
+                continue;
+            }
+
+            let border_frac = if border.is_some() && bw > 0.0 {
+                smoothstep(-0.5, 0.5, dist + bw)
+            } else {
+                0.0
+            };
+
+            let src_r_pm =
+                (f_pm[0] * (1.0 - border_frac) + b_over_f_pm[0] * border_frac) * outer_cov;
+            let src_g_pm =
+                (f_pm[1] * (1.0 - border_frac) + b_over_f_pm[1] * border_frac) * outer_cov;
+            let src_b_pm =
+                (f_pm[2] * (1.0 - border_frac) + b_over_f_pm[2] * border_frac) * outer_cov;
+            let src_a = (f_pm[3] * (1.0 - border_frac) + b_over_f_pm[3] * border_frac) * outer_cov;
+
+            if src_a <= 0.0 {
+                continue;
+            }
+
+            let existing = dest.get_pixel(px as u32, py as u32);
+            let dr = existing[0] as f32 / 255.0;
+            let dg = existing[1] as f32 / 255.0;
+            let db = existing[2] as f32 / 255.0;
+            let da = existing[3] as f32 / 255.0;
+
+            let out_a = src_a + da * (1.0 - src_a);
+            if out_a > 0.0 {
+                let inv_src = 1.0 - src_a;
+                let out_r = (src_r_pm + dr * da * inv_src) / out_a;
+                let out_g = (src_g_pm + dg * da * inv_src) / out_a;
+                let out_b = (src_b_pm + db * da * inv_src) / out_a;
+                dest.put_pixel(
+                    px as u32,
+                    py as u32,
+                    image::Rgba([
+                        (out_r * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (out_g * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (out_b * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (out_a * 255.0).round().clamp(0.0, 255.0) as u8,
+                    ]),
+                );
+            }
+        }
+    }
+}
+
 fn rasterize_glyph(
     gid: u16,
     xform: GlyphTransform,
     color: &[f32; 4],
+    force_solid_color: bool,
     scaler: &mut swash::scale::Scaler,
     dest: &mut image::RgbaImage,
 ) {
@@ -967,7 +1208,11 @@ fn rasterize_glyph(
                             let a1 = p01.3 * (1.0 - x_fract) + p11.3 * x_fract;
                             let a = a0 * (1.0 - y_fract) + a1 * y_fract;
 
-                            (r, g, b, a * alpha)
+                            if force_solid_color {
+                                (color[0], color[1], color[2], a * alpha)
+                            } else {
+                                (r, g, b, a * alpha)
+                            }
                         } else {
                             let v00 = data[y0 * gw as usize + x0] as f32;
                             let v10 = data[y0 * gw as usize + x1] as f32;
@@ -1148,7 +1393,8 @@ impl ResolvedNode {
             ResolvedNodeType::Spacer { .. } => {}
             ResolvedNodeType::VStack { children, .. }
             | ResolvedNodeType::HStack { children, .. }
-            | ResolvedNodeType::ZStack { children, .. } => {
+            | ResolvedNodeType::ZStack { children, .. }
+            | ResolvedNodeType::Box { children, .. } => {
                 for child in children {
                     child.count_text_units(chars, words, lines_count);
                 }
@@ -1257,6 +1503,8 @@ mod tests {
                 font: String::new(),
                 font_size: 24.0,
                 color: [1.0, 1.0, 1.0, 1.0],
+                shadow_color: None,
+                shadow_offset: [0.0, 4.0],
                 axes: HashMap::new(),
                 alignment: Alignment::Left,
                 lines: lines.into_iter().map(String::from).collect(),
@@ -1265,6 +1513,7 @@ mod tests {
                 normalized_coords: Vec::new(),
             },
             padding: [0.0; 4],
+            style: BoxStyle::default(),
             frame: Rect::default(),
             measured_size: Size::default(),
         }
@@ -1358,53 +1607,23 @@ mod tests {
             spacing: Some(serde_json::json!(10.0)),
             alignment: Some("center".to_string()),
             padding: Some(serde_json::json!([20.0, 10.0])),
-            size: None,
-            text: None,
-            font: None,
-            font_size: None,
-            color: None,
-            axes: None,
             children: Some(vec![
                 LayoutNode {
                     r#type: "spacer".to_string(),
-                    spacing: None,
-                    alignment: None,
-                    padding: None,
                     size: Some(serde_json::json!(40.0)),
-                    text: None,
-                    font: None,
-                    font_size: None,
-                    color: None,
-                    axes: None,
-                    children: None,
+                    ..Default::default()
                 },
                 LayoutNode {
                     r#type: "spacer".to_string(),
-                    spacing: None,
-                    alignment: None,
-                    padding: None,
-                    size: None,
-                    text: None,
-                    font: None,
-                    font_size: None,
-                    color: None,
-                    axes: None,
-                    children: None,
+                    ..Default::default()
                 },
                 LayoutNode {
                     r#type: "spacer".to_string(),
-                    spacing: None,
-                    alignment: None,
-                    padding: None,
                     size: Some(serde_json::json!(60.0)),
-                    text: None,
-                    font: None,
-                    font_size: None,
-                    color: None,
-                    axes: None,
-                    children: None,
+                    ..Default::default()
                 },
             ]),
+            ..Default::default()
         };
 
         let mut resolved = resolve_layout_node(&raw, EvalContext::clip_only(0.0, 1.0, 200, 300));
@@ -1420,5 +1639,111 @@ mod tests {
         } else {
             panic!("expected VStack");
         }
+    }
+
+    #[test]
+    fn box_node_rasterizes_rounded_fill_and_border() {
+        let font_assets = HashMap::new();
+        let raw = LayoutNode {
+            r#type: "zstack".to_string(),
+            alignment: Some("center".to_string()),
+            children: Some(vec![LayoutNode {
+                r#type: "box".to_string(),
+                width: Some(serde_json::json!(80.0)),
+                height: Some(serde_json::json!(40.0)),
+                background: Some(serde_json::json!([0.0, 0.5, 1.0, 1.0])),
+                corner_radius: Some(serde_json::json!(16.0)),
+                border_width: Some(serde_json::json!(4.0)),
+                border_color: Some(serde_json::json!([1.0, 1.0, 1.0, 1.0])),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+
+        let ctx = EvalContext::clip_only(0.0, 1.0, 100, 100);
+        let mut resolved = resolve_layout_node(&raw, ctx);
+        resolved.measure(100.0, 100.0, &font_assets);
+        resolved.arrange(0.0, 0.0, 100.0, 100.0);
+
+        let mut img = image::RgbaImage::from_pixel(100, 100, image::Rgba([0, 0, 0, 0]));
+        resolved.rasterize(&mut img, &font_assets, ctx, None, None);
+
+        // Box spans x=[10..90), y=[30..70)
+        // Center pixel should be the blue fill.
+        let center = img.get_pixel(50, 50);
+        assert_eq!(center.0, [0, 128, 255, 255], "center pixel: {:?}", center);
+
+        // Top-edge interior (inside 4px border, away from 16px rounded corners) should be white.
+        let border_px = img.get_pixel(50, 31);
+        assert_eq!(
+            border_px.0,
+            [255, 255, 255, 255],
+            "border pixel: {:?}",
+            border_px
+        );
+
+        // Outer corner of the box bounding rect should be transparent due to corner_radius=16.
+        let corner_px = img.get_pixel(10, 30);
+        assert_eq!(corner_px[3], 0, "rounded corner should be transparent");
+    }
+
+    #[test]
+    fn text_drop_shadow_renders_offset_silhouette_behind_glyphs() {
+        let font_bytes = std::fs::read("library/fonts/Inter-VF.ttf")
+            .expect("bundled Inter-VF.ttf must be readable");
+        let mut font_assets = HashMap::new();
+        font_assets.insert("inter".to_string(), font_bytes);
+
+        let make_text = |with_shadow: bool| {
+            let raw = LayoutNode {
+                r#type: "zstack".to_string(),
+                alignment: Some("center".to_string()),
+                children: Some(vec![LayoutNode {
+                    r#type: "text".to_string(),
+                    text: Some(serde_json::json!("H")),
+                    font: Some("inter".to_string()),
+                    font_size: Some(serde_json::json!(64.0)),
+                    color: Some(serde_json::json!([1.0, 1.0, 1.0, 1.0])),
+                    shadow_color: with_shadow.then(|| serde_json::json!([1.0, 0.0, 0.0, 1.0])),
+                    shadow_offset: with_shadow.then(|| serde_json::json!([6.0, 6.0])),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            };
+            let ctx = EvalContext::clip_only(0.0, 1.0, 128, 128);
+            let mut resolved = resolve_layout_node(&raw, ctx);
+            resolved.measure(128.0, 128.0, &font_assets);
+            resolved.arrange(0.0, 0.0, 128.0, 128.0);
+            let mut img = image::RgbaImage::from_pixel(128, 128, image::Rgba([0, 0, 0, 0]));
+            resolved.rasterize(&mut img, &font_assets, ctx, None, None);
+            img
+        };
+
+        let plain = make_text(false);
+        let shadowed = make_text(true);
+
+        // Shadowed image must contain red shadow pixels (R > 200, G < 40, B < 40)
+        // where the plain glyph had none, AND still preserve white foreground pixels.
+        let red_shadow_pixels = shadowed
+            .pixels()
+            .filter(|p| p[3] > 200 && p[0] > 200 && p[1] < 40 && p[2] < 40)
+            .count();
+        let opaque_white_fg = shadowed
+            .pixels()
+            .filter(|p| p.0 == [255, 255, 255, 255])
+            .count();
+        let plain_opaque_white = plain
+            .pixels()
+            .filter(|p| p.0 == [255, 255, 255, 255])
+            .count();
+
+        assert!(
+            red_shadow_pixels > 50,
+            "expected visible offset red shadow pixels, got {red_shadow_pixels}"
+        );
+        assert_eq!(
+            opaque_white_fg, plain_opaque_white,
+            "shadow must draw behind foreground without obscuring opaque white glyph pixels"
+        );
     }
 }

@@ -353,6 +353,9 @@ fn build_clip(node: &KdlNode, defs: &Defs, visiting: &mut Vec<String>) -> Result
             "offset" | "trim_start" => {
                 m.insert(k.to_string(), value_to_json(v.value()));
             }
+            "corner_radius" => {
+                m.insert("corner_radius".into(), dynamic_from_prop(v));
+            }
             "color" if clip_type == "solid" => {
                 color_prop = Some(color_to_json(v.value())?);
             }
@@ -367,6 +370,9 @@ fn build_clip(node: &KdlNode, defs: &Defs, visiting: &mut Vec<String>) -> Result
             }
             "color" if clip_type == "text" => {
                 text_params.insert("color".into(), color_to_json(v.value())?);
+            }
+            "shadow_color" if clip_type == "text" => {
+                text_params.insert("shadow_color".into(), color_to_json(v.value())?);
             }
             _ => {
                 params.insert(k.to_string(), dynamic_from_prop(v));
@@ -384,6 +390,9 @@ fn build_clip(node: &KdlNode, defs: &Defs, visiting: &mut Vec<String>) -> Result
                 "transform" => {
                     m.insert("transform".into(), build_transform(c, defs, visiting)?);
                 }
+                "corner_radius" => {
+                    m.insert("corner_radius".into(), node_to_dynamic(c)?);
+                }
                 "fx" | "effects" => {
                     m.insert("effects".into(), build_effects(c, defs, visiting)?);
                 }
@@ -399,12 +408,15 @@ fn build_clip(node: &KdlNode, defs: &Defs, visiting: &mut Vec<String>) -> Result
                 "exit" => {
                     text_params.insert("exit".into(), build_text_transition(c, defs, visiting)?);
                 }
-                "vstack" | "hstack" | "zstack" => {
+                "vstack" | "hstack" | "zstack" | "box" | "rect" => {
                     text_params.insert("kind".into(), Value::String("layout".into()));
                     text_params.insert("body".into(), build_layout_node(c)?);
                 }
                 "axes" => {
                     text_params.insert("axes".into(), build_axes(c)?);
+                }
+                "shadow_offset" | "shadow_color" if clip_type == "text" => {
+                    text_params.insert(c.name().value().to_string(), node_to_dynamic(c)?);
                 }
                 other => return Err(format!("unknown child `{other}` in clip `{id}`")),
             }
@@ -517,6 +529,9 @@ fn build_text_transition(
             "delay" => {
                 m.insert("delay".into(), value_to_json(v.value()));
             }
+            "ease" | "easing" => {
+                m.insert("easing".into(), value_to_json(v.value()));
+            }
             _ => {
                 m.insert(k.to_string(), value_to_json(v.value()));
             }
@@ -565,7 +580,9 @@ fn build_start_transform(node: &KdlNode) -> Result<Value, String> {
     Ok(Value::Object(m))
 }
 
-const LAYOUT_TYPES: [&str; 5] = ["vstack", "hstack", "zstack", "text", "spacer"];
+const LAYOUT_TYPES: [&str; 7] = [
+    "vstack", "hstack", "zstack", "box", "rect", "text", "spacer",
+];
 
 fn build_layout_node(node: &KdlNode) -> Result<Value, String> {
     let kind = node.name().value();
@@ -612,6 +629,15 @@ fn build_layout_node(node: &KdlNode) -> Result<Value, String> {
             "color" => {
                 m.insert("color".into(), color_to_json(v.value())?);
             }
+            "background" | "bg" => {
+                m.insert("background".into(), color_to_json(v.value())?);
+            }
+            "border_color" => {
+                m.insert("border_color".into(), color_to_json(v.value())?);
+            }
+            "shadow_color" => {
+                m.insert("shadow_color".into(), color_to_json(v.value())?);
+            }
             _ => {
                 m.insert(k.to_string(), dynamic_from_prop(v));
             }
@@ -636,6 +662,13 @@ fn build_layout_node(node: &KdlNode) -> Result<Value, String> {
                 }
                 "axes" => {
                     m.insert("axes".into(), build_axes(c)?);
+                }
+                "bg" | "background" => {
+                    m.insert("background".into(), node_to_dynamic(c)?);
+                }
+                "corner_radius" | "border_width" | "border_color" | "width" | "height"
+                | "shadow_color" | "shadow_offset" => {
+                    m.insert(c.name().value().to_string(), node_to_dynamic(c)?);
                 }
                 other => return Err(format!("unknown layout child `{other}`")),
             }
@@ -829,6 +862,16 @@ fn build_keyframe(node: &KdlNode) -> Result<Value, String> {
 
     if let Some(e) = property(node, "ease").or_else(|| property(node, "easing")) {
         m.insert("easing".into(), value_to_json(e));
+    }
+    if let Some(children) = node.children() {
+        for c in children.nodes() {
+            match c.name().value() {
+                "ease" | "easing" => {
+                    m.insert("easing".into(), numeric_array(c));
+                }
+                other => return Err(format!("unknown child `{other}` in `key`")),
+            }
+        }
     }
     Ok(Value::Object(m))
 }
@@ -1287,6 +1330,52 @@ mod tests {
             "unexpected clip params: {:?}",
             clip.get("params")
         );
+        assert_valid(src);
+    }
+
+    #[test]
+    fn box_layout_shadows_corner_radius_and_cubic_bezier() {
+        let src = r##"
+            composition width=800 height=600 fps=30 duration=2.0
+            output "out.png"
+            font "ui" path="Inter.ttf"
+            track "t" {
+                solid "card" 2.0 color="#1A1A2E" corner_radius=24 {
+                    transform {
+                        opacity {
+                            key 0.0 0.0 ease="cubic-bezier(0.22, 1.0, 0.36, 1.0)"
+                            key 1.0 1.0
+                        }
+                    }
+                }
+                text "badge" 2.0 {
+                    zstack align="center" {
+                        box bg="#000000CC" corner_radius=20 border_width=2 border_color="#FFFFFF66" {
+                            padding 12 24
+                            text "LIVE" font="ui" size=36 color="#FFFFFF" shadow_color="#000000CC" {
+                                shadow_offset 0 4
+                            }
+                        }
+                    }
+                }
+            }
+        "##;
+        let v = transpile(src);
+        let card = &v["tracks"][0]["clips"][0];
+        assert_eq!(card["corner_radius"], 24);
+        assert_eq!(
+            card["transform"]["opacity"][0]["easing"],
+            "cubic-bezier(0.22, 1.0, 0.36, 1.0)"
+        );
+        let box_node = &v["tracks"][0]["clips"][1]["text_params"]["body"]["children"][0];
+        assert_eq!(box_node["type"], "box");
+        assert_eq!(box_node["corner_radius"], 20);
+        assert_eq!(box_node["border_width"], 2);
+        assert!(box_node["background"].is_array());
+        assert!(box_node["border_color"].is_array());
+        let txt = &box_node["children"][0];
+        assert!(txt["shadow_color"].is_array());
+        assert_eq!(txt["shadow_offset"], serde_json::json!([0, 4]));
         assert_valid(src);
     }
 }

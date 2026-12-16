@@ -20,7 +20,7 @@ render timeline.kdl --emit-json  # inspect the transpiled JSON and exit
 | `key=value` property | Scalar, string, or boolean field |
 | Child node with positional args | Multi-component value (vector, padding) |
 | `(expr)"..."` type annotation | `{ "expression": "..." }` |
-| `"#rgb"`, `"#rrggbb"`, `"#rrggbbaa"` on `color` | `[r, g, b, a]` floats in `0.0–1.0` |
+| `"#rgb"`, `"#rrggbb"`, `"#rrggbbaa"` on color fields | `[r, g, b, a]` floats in `0.0–1.0` (`color`, `background`/`bg`, `border_color`, `shadow_color`) |
 | `// ...` | Comment (dropped) |
 
 Numbers are unitless seconds (`solid "a" 2.0`, `fade ... at=1.5 dur=1.0`).
@@ -69,9 +69,9 @@ track "main" {
 ```
 
 Clip properties: `dur`/`duration`, `asset`, `offset`, `trim_start`,
-`scale_mode`, `blend_mode`, `shader`, `preset` (plus `color` on `solid`/`text`,
-and `text`/`font`/`size`/`font_size` on simple `text`). Other properties become
-`params` entries.
+`scale_mode`, `blend_mode`, `corner_radius`, `shader`, `preset` (plus `color` on
+`solid`/`text`, and `text`/`font`/`size`/`font_size`/`shadow_color` on simple
+`text`). Other properties become `params` entries.
 
 ### Transform, Effects, and Params
 
@@ -122,8 +122,8 @@ block.
 
 ## Text & Layout
 
-A `text` clip uses simple mode unless it contains a `vstack`, `hstack`, or
-`zstack` child (`kind: "layout"`).
+A `text` clip uses simple mode unless it contains a `vstack`, `hstack`,
+`zstack`, `box`, or `rect` child (`kind: "layout"`).
 
 ```kdl
 // Simple mode
@@ -136,15 +136,22 @@ text "t" 5.0 {
     enter use="rise"
     vstack spacing=10 align="center" {
         padding 100 60 100 60
-        text "Title" font="ui" size=72 color="#F2E633"
+        box bg="#000000B0" corner_radius=16 border_width=2 border_color="#FFFFFF66" {
+            padding 14 28
+            text "Title" font="ui" size=72 color="#F2E633" shadow_color="#000000CC" {
+                shadow_offset 0 4
+            }
+        }
         spacer 60   // fixed extent; bare `spacer` is flexible
         text "Subtitle" font="ui" size=44 color="#FFFFFFE6"
     }
 }
 ```
 
-Layout nodes: `vstack`, `hstack`, `zstack`, `text`, `spacer`. Aliases:
-`align`/`alignment`, `size`/`font_size`/`size_px` (on `text`).
+Layout nodes: `vstack`, `hstack`, `zstack`, `box`/`rect`, `text`, `spacer`.
+Aliases: `align`/`alignment`, `bg`/`background`, `size`/`font_size`/`size_px`
+(on `text`). Any layout node accepts `background`/`bg`, `corner_radius`,
+`border_width`, and `border_color`.
 
 ### Entrance & Exit
 
@@ -169,7 +176,8 @@ Aliases: `enter`/`entrance`, `from`/`start_transform`, `offset`/`position_offset
 | Keyframes | `opacity { key 0.0 0.0 ease="ease_out"; key 1.5 1.0 }` | `[{"time":0,"value":0,"easing":"ease_out"},...]` |
 
 `key <time> <value...>` produces a scalar for one value argument or an array
-for multiple; `ease=` (alias `easing=`) sets segment easing.
+for multiple; `ease=` (alias `easing=`) sets segment easing (`ease_out`,
+`cubic-bezier(0.22, 1.0, 0.36, 1.0)`, or a child `ease 0.22 1.0 0.36 1.0`).
 
 ## Reuse: `def` / `use`
 

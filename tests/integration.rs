@@ -1397,3 +1397,114 @@ fn test_audio_controls_volume_fades_loop_and_limiter_encode() {
 
     let _ = std::fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn test_corner_radius_box_layout_and_text_shadow_gpu() {
+    let out_dir = std::env::temp_dir().join(format!("render_motion_gfx_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    // 1. Clip corner_radius on a solid card leaves corners transparent while edges & center stay opaque.
+    let card_png = out_dir.join("rounded_card.png");
+    let card_spec = render::pipeline::finalize_spec(serde_json::json!({
+        "version": "1.0",
+        "output": card_png.to_string_lossy(),
+        "composition": { "width": 100, "height": 100, "fps": 30, "duration": 1.0 },
+        "assets": {},
+        "tracks": [{
+            "id": "main",
+            "clips": [{
+                "id": "card",
+                "type": "solid",
+                "duration": 1.0,
+                "corner_radius": 24.0,
+                "solid_params": { "color": [0.2, 0.6, 1.0, 1.0] }
+            }]
+        }]
+    }))
+    .unwrap();
+    render::pipeline::render(
+        card_spec,
+        &render::pipeline::RenderOptions::default(),
+        &|_| {},
+    )
+    .unwrap();
+
+    let card_img = image::open(&card_png).unwrap().to_rgba8();
+    assert_eq!(
+        card_img.get_pixel(0, 0).0[3],
+        0,
+        "top-left corner should be clipped transparent"
+    );
+    assert_eq!(
+        card_img.get_pixel(99, 99).0[3],
+        0,
+        "bottom-right corner should be clipped transparent"
+    );
+    assert_eq!(
+        card_img.get_pixel(50, 50).0[3],
+        255,
+        "center should remain opaque"
+    );
+    assert_eq!(
+        card_img.get_pixel(0, 50).0[3],
+        255,
+        "left straight edge should remain fully opaque"
+    );
+    assert_eq!(
+        card_img.get_pixel(99, 50).0[3],
+        255,
+        "right straight edge should remain fully opaque"
+    );
+
+    // 2. KDL spec combining a rounded bordered `box` pill, shadowed `text`, and `cubic-bezier(...)`.
+    let badge_png = out_dir.join("badge.png");
+    let kdl = format!(
+        r##"
+        composition width=256 height=128 fps=30 duration=1.0
+        output "{}"
+        font "inter" path="library/fonts/Inter-VF.ttf"
+        track "ui" {{
+            text "pill" 1.0 {{
+                transform {{
+                    opacity {{
+                        key 0.0 1.0 ease="cubic-bezier(0.22, 1.0, 0.36, 1.0)"
+                        key 1.0 1.0
+                    }}
+                }}
+                zstack align="center" {{
+                    box bg="#102040FF" corner_radius=20 border_width=3 border_color="#FFFFFFFF" {{
+                        padding 16 28
+                        text "LIVE" font="inter" size=40 color="#FFFFFFFF" shadow_color="#FF0000FF" {{
+                            shadow_offset 4 4
+                        }}
+                    }}
+                }}
+            }}
+        }}
+        "##,
+        badge_png.to_string_lossy()
+    );
+    let badge_spec =
+        render::pipeline::finalize_spec(render::kdl_spec::kdl_to_spec_json(&kdl).unwrap()).unwrap();
+    render::pipeline::render(
+        badge_spec,
+        &render::pipeline::RenderOptions::default(),
+        &|_| {},
+    )
+    .unwrap();
+
+    let badge_img = image::open(&badge_png).unwrap().to_rgba8();
+    // Outside pill should be transparent.
+    assert_eq!(badge_img.get_pixel(2, 2).0[3], 0);
+    // Pill interior should contain navy background, white text/border, and red drop shadow pixels.
+    let has_navy = badge_img
+        .pixels()
+        .any(|p| p[3] == 255 && p[0] <= 24 && p[1] >= 24 && p[1] <= 42 && p[2] >= 54 && p[2] <= 74);
+    let has_red_shadow = badge_img
+        .pixels()
+        .any(|p| p[3] == 255 && p[0] > 200 && p[1] < 40 && p[2] < 40);
+    assert!(has_navy, "expected rounded box background pixels");
+    assert!(has_red_shadow, "expected red text drop shadow pixels");
+
+    let _ = std::fs::remove_dir_all(&out_dir);
+}

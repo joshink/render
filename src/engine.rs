@@ -579,7 +579,8 @@ impl RenderContext {
             blend_mode: clip.blend_mode.unwrap_or_default().as_u32(),
             grayscale: 0,
             brightness: 1.0,
-            _padding: [0, 0],
+            corner_radius: 0.0,
+            _padding: 0,
             solid_color: [0.0, 0.0, 0.0, 1.0],
         };
 
@@ -623,7 +624,22 @@ impl RenderContext {
             let mut resolved = crate::layout::resolve_layout_node(&root_node, ctx);
 
             resolved.measure(ctx.width as f32, ctx.height as f32, &self.font_assets);
-            resolved.arrange(0.0, 0.0, ctx.width as f32, ctx.height as f32);
+            let (root_x, root_y, root_w, root_h) = match &resolved.r#type {
+                crate::layout::ResolvedNodeType::Box { width, height, .. }
+                    if width.is_some() || height.is_some() =>
+                {
+                    let w = width.unwrap_or(ctx.width as f32);
+                    let h = height.unwrap_or(ctx.height as f32);
+                    (
+                        (ctx.width as f32 - w) * 0.5,
+                        (ctx.height as f32 - h) * 0.5,
+                        w,
+                        h,
+                    )
+                }
+                _ => (0.0, 0.0, ctx.width as f32, ctx.height as f32),
+            };
+            resolved.arrange(root_x, root_y, root_w, root_h);
 
             let mut dest_img =
                 image::ImageBuffer::from_pixel(ctx.width, ctx.height, image::Rgba([0, 0, 0, 0]));
@@ -670,11 +686,6 @@ impl RenderContext {
     fn simple_to_layout(params: &crate::config::TextParams) -> crate::config::LayoutNode {
         crate::config::LayoutNode {
             r#type: "text".to_string(),
-            spacing: None,
-            alignment: None,
-            children: None,
-            padding: None,
-            size: None,
             text: params
                 .text
                 .as_ref()
@@ -685,7 +696,10 @@ impl RenderContext {
                 .color
                 .as_ref()
                 .map(|c| serde_json::Value::from(c.to_vec())),
+            shadow_color: params.shadow_color.clone(),
+            shadow_offset: params.shadow_offset.clone(),
             axes: params.axes.clone(),
+            ..Default::default()
         }
     }
 

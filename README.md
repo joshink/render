@@ -121,8 +121,9 @@ track "background" {
 
 ### Multi-track compositing
 
-Z-ordered tracks (`0` is backmost) with sequential clips, 12 blend modes, and
-animated transforms (`position`, `scale`, `rotation`, `opacity`).
+Z-ordered tracks (`0` is backmost) with sequential clips, 12 blend modes,
+anti-aliased `corner_radius` masking, and animated transforms (`position`,
+`scale`, `rotation`, `opacity`).
 
 ```kdl
 track "bg" {
@@ -215,9 +216,10 @@ track "main" {
 
 ### Text & layout
 
-Simple text or `vstack`/`hstack`/`zstack`/`spacer` layouts, variable OpenType
-font axes (`swash`, bundled `library/fonts/Inter-VF.ttf`), and staggered
-`letter`/`word`/`line` entrance/exit transitions.
+Simple text or `vstack`/`hstack`/`zstack`/`box`/`spacer` layouts with rounded
+fills, borders, text drop shadows, variable OpenType font axes (`swash`, bundled
+`library/fonts/Inter-VF.ttf`), and staggered `letter`/`word`/`line`
+entrance/exit transitions.
 
 ```kdl
 font "ui" path="fonts/Inter-VF.ttf"
@@ -241,9 +243,9 @@ track "titles" {
 ### Dynamic values
 
 Numeric properties accept constants, eased keyframes (`linear`, `ease_in`,
-`ease_out`, `ease_in_out`, or `[x1, y1, x2, y2]` cubic-bezier), or math
-expressions (`time`, `clip_time`, `clip.duration`, `comp.width`, `comp.height`,
-`pi`, and `sin cos tan abs sqrt pow min max clamp`).
+`ease_out`, `ease_in_out`, `cubic-bezier(x1, y1, x2, y2)`, or `[x1, y1, x2, y2]`),
+or math expressions (`time`, `clip_time`, `clip.duration`, `comp.width`,
+`comp.height`, `pi`, and `sin cos tan abs sqrt pow min max clamp`).
 
 ```kdl
 transform {

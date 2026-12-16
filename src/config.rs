@@ -483,6 +483,8 @@ pub struct Clip {
     #[serde(default)]
     pub blend_mode: Option<BlendMode>,
     #[serde(default)]
+    pub corner_radius: Option<serde_json::Value>,
+    #[serde(default)]
     pub params: Option<HashMap<String, serde_json::Value>>,
 }
 
@@ -501,6 +503,10 @@ pub struct TextParams {
     pub color: Option<[f32; 4]>,
     #[serde(default)]
     pub axes: Option<HashMap<String, serde_json::Value>>,
+    #[serde(default)]
+    pub shadow_color: Option<serde_json::Value>,
+    #[serde(default)]
+    pub shadow_offset: Option<serde_json::Value>,
 
     pub kind: Option<String>,
     pub body: Option<LayoutNode>,
@@ -543,19 +549,45 @@ fn default_granularity() -> std::borrow::Cow<'static, str> {
 }
 
 /// A node in the text layout tree.
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Debug, Clone, Default)]
 pub struct LayoutNode {
     #[serde(rename = "type", alias = "kind")]
     pub r#type: String,
+    #[serde(default)]
     pub spacing: Option<serde_json::Value>,
+    #[serde(default)]
     pub alignment: Option<String>,
+    #[serde(default)]
     pub children: Option<Vec<LayoutNode>>,
+    #[serde(default)]
     pub padding: Option<serde_json::Value>,
+    #[serde(default)]
     pub size: Option<serde_json::Value>,
+    #[serde(default)]
+    pub width: Option<serde_json::Value>,
+    #[serde(default)]
+    pub height: Option<serde_json::Value>,
+    #[serde(default)]
+    pub background: Option<serde_json::Value>,
+    #[serde(default)]
+    pub corner_radius: Option<serde_json::Value>,
+    #[serde(default)]
+    pub border_width: Option<serde_json::Value>,
+    #[serde(default)]
+    pub border_color: Option<serde_json::Value>,
+    #[serde(default)]
     pub text: Option<serde_json::Value>,
+    #[serde(default)]
     pub font: Option<String>,
+    #[serde(default)]
     pub font_size: Option<serde_json::Value>,
+    #[serde(default)]
     pub color: Option<serde_json::Value>,
+    #[serde(default)]
+    pub shadow_color: Option<serde_json::Value>,
+    #[serde(default)]
+    pub shadow_offset: Option<serde_json::Value>,
+    #[serde(default)]
     pub axes: Option<HashMap<String, serde_json::Value>>,
 }
 
@@ -611,7 +643,8 @@ pub struct CompositorParams {
     pub blend_mode: u32,
     pub grayscale: u32,
     pub brightness: f32,
-    pub _padding: [u32; 2],
+    pub corner_radius: f32,
+    pub _padding: u32,
     pub solid_color: [f32; 4],
 }
 
@@ -1410,11 +1443,19 @@ impl Clip {
             .unwrap_or(1.0)
     }
 
+    pub fn eval_corner_radius(&self, ctx: EvalContext) -> f32 {
+        self.corner_radius
+            .as_ref()
+            .map(|v| evaluate_float(v, ctx, 0.0).max(0.0))
+            .unwrap_or(0.0)
+    }
+
     pub fn eval_compositor_params(&self, ctx: EvalContext) -> CompositorParams {
         let position = self.eval_position(ctx);
         let scale = self.eval_scale(ctx);
         let rotation = self.eval_rotation(ctx);
         let opacity = self.eval_opacity(ctx);
+        let corner_radius = self.eval_corner_radius(ctx);
         let blend_mode_u32 = self.blend_mode.unwrap_or_default().as_u32();
 
         // Per-clip effects (including grayscale and brightness) are dispatched
@@ -1429,7 +1470,8 @@ impl Clip {
             blend_mode: blend_mode_u32,
             grayscale: 0,
             brightness: 1.0,
-            _padding: [0, 0],
+            corner_radius,
+            _padding: 0,
             solid_color: [0.0, 0.0, 0.0, 1.0],
         }
     }
