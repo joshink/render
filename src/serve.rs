@@ -77,16 +77,36 @@ pub struct JobState {
 
 impl JobState {
     fn queued() -> Self {
-        JobState { status: JobPhase::Queued, progress: None, output: None, error: None }
+        JobState {
+            status: JobPhase::Queued,
+            progress: None,
+            output: None,
+            error: None,
+        }
     }
     fn running(progress: Option<Progress>) -> Self {
-        JobState { status: JobPhase::Running, progress, output: None, error: None }
+        JobState {
+            status: JobPhase::Running,
+            progress,
+            output: None,
+            error: None,
+        }
     }
     fn done(output: String) -> Self {
-        JobState { status: JobPhase::Done, progress: None, output: Some(output), error: None }
+        JobState {
+            status: JobPhase::Done,
+            progress: None,
+            output: Some(output),
+            error: None,
+        }
     }
     fn failed(error: String) -> Self {
-        JobState { status: JobPhase::Failed, progress: None, output: None, error: Some(error) }
+        JobState {
+            status: JobPhase::Failed,
+            progress: None,
+            output: None,
+            error: Some(error),
+        }
     }
     fn is_terminal(&self) -> bool {
         matches!(self.status, JobPhase::Done | JobPhase::Failed)
@@ -178,7 +198,10 @@ pub fn serve(opts: ServeOptions) -> Result<()> {
         .route("/render/{id}", get(job_status))
         .route("/render/{id}/events", get(job_events))
         .route("/healthz", get(healthz))
-        .with_state(AppState { registry, queue: queue_tx });
+        .with_state(AppState {
+            registry,
+            queue: queue_tx,
+        });
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -283,7 +306,9 @@ fn worker_loop(
         // Jobs still queued when shutdown begins are failed, not rendered —
         // the HTTP side is already gone, so no client could collect them.
         if shutting_down.load(Ordering::SeqCst) {
-            let _ = tx.send(JobState::failed("Server shut down before the job started".to_string()));
+            let _ = tx.send(JobState::failed(
+                "Server shut down before the job started".to_string(),
+            ));
             continue;
         }
 
@@ -353,7 +378,11 @@ async fn healthz() -> impl IntoResponse {
 /// `POST /render` — accepts a render spec as JSON (or KDL with a
 /// `Content-Type` containing "kdl"), validates it, and enqueues it.
 /// Responds `202 Accepted` with the job id.
-async fn submit_render(State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+async fn submit_render(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -361,7 +390,12 @@ async fn submit_render(State(state): State<AppState>, headers: HeaderMap, body: 
 
     let src = match std::str::from_utf8(&body) {
         Ok(s) => s,
-        Err(_) => return error_response(StatusCode::BAD_REQUEST, "Spec body is not valid UTF-8".into()),
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "Spec body is not valid UTF-8".into(),
+            )
+        }
     };
     let spec_value = match pipeline::spec_json_from_str(src, content_type.contains("kdl")) {
         Ok(v) => v,
@@ -391,7 +425,11 @@ async fn submit_render(State(state): State<AppState>, headers: HeaderMap, body: 
     let (tx, rx) = watch::channel(JobState::queued());
     lock_unpoisoned(&state.registry).insert(id.clone(), rx);
 
-    match state.queue.try_send(QueueItem { id: id.clone(), spec, tx }) {
+    match state.queue.try_send(QueueItem {
+        id: id.clone(),
+        spec,
+        tx,
+    }) {
         Ok(()) => {
             info!("Queued render job {} (output: {})", id, dest);
             (
@@ -408,11 +446,17 @@ async fn submit_render(State(state): State<AppState>, headers: HeaderMap, body: 
         Err(mpsc::TrySendError::Full(_)) => {
             lock_unpoisoned(&state.registry).remove(&id);
             warn!("Render queue full, rejecting job");
-            error_response(StatusCode::SERVICE_UNAVAILABLE, "Render queue is full, retry later".into())
+            error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Render queue is full, retry later".into(),
+            )
         }
         Err(mpsc::TrySendError::Disconnected(_)) => {
             lock_unpoisoned(&state.registry).remove(&id);
-            error_response(StatusCode::SERVICE_UNAVAILABLE, "Render workers are not running".into())
+            error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Render workers are not running".into(),
+            )
         }
     }
 }
@@ -444,7 +488,11 @@ async fn job_events(State(state): State<AppState>, Path(id): Path<String>) -> Re
     }
 
     let stream = futures_util::stream::unfold(
-        StreamState { rx, first: true, ended: false },
+        StreamState {
+            rx,
+            first: true,
+            ended: false,
+        },
         |mut st| async move {
             if st.ended {
                 return None;
@@ -465,5 +513,7 @@ async fn job_events(State(state): State<AppState>, Path(id): Path<String>) -> Re
         },
     );
 
-    Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }

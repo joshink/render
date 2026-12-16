@@ -57,18 +57,22 @@ pub fn pack_custom_params(
 ) -> Vec<u8> {
     let mut keys: Vec<&String> = params.keys().collect();
     keys.sort(); // Naga reflection replaces this fallback path when shader layout is known
-    
+
     let mut buffer = Vec::new();
     for key in keys {
         let val = &params[key];
-        
+
         // 1. Detect vec2
         let is_vec2 = if let Some(arr) = val.as_array() {
             if arr.len() == 2 && arr[0].as_f64().is_some() && arr[1].as_f64().is_some() {
                 true
             } else if !arr.is_empty() && arr[0].is_object() && arr[0].get("time").is_some() {
                 // Keyframe array. Check if value is an array of length 2
-                arr[0].get("value").and_then(|v| v.as_array()).map(|v_arr| v_arr.len() == 2).unwrap_or(false)
+                arr[0]
+                    .get("value")
+                    .and_then(|v| v.as_array())
+                    .map(|v_arr| v_arr.len() == 2)
+                    .unwrap_or(false)
             } else {
                 false
             }
@@ -145,11 +149,7 @@ fn align_uniform_buffer(buf: &mut Vec<u8>) {
     buf.resize(aligned.max(16), 0);
 }
 
-pub fn pack_effect_params(
-    registry: &ShaderRegistry,
-    effect: &Effect,
-    ctx: EvalContext,
-) -> Vec<u8> {
+pub fn pack_effect_params(registry: &ShaderRegistry, effect: &Effect, ctx: EvalContext) -> Vec<u8> {
     if let Some(meta) = registry.find_effect(&effect.effect_type) {
         let mut sorted_params = meta.params.clone();
         sorted_params.sort_by(|a, b| a.target_name().cmp(b.target_name()));
@@ -428,23 +428,38 @@ impl RenderContext {
                     let clip_time_a = (time - start_times[from_idx]).clamp(0.0, from_clip.duration);
                     let clip_time_b = (time - start_times[to_idx]).clamp(0.0, to_clip.duration);
 
-                    let ctx_a = EvalContext::new(time, clip_time_a, from_clip.duration, comp_w, comp_h);
-                    let ctx_b = EvalContext::new(time, clip_time_b, to_clip.duration, comp_w, comp_h);
+                    let ctx_a =
+                        EvalContext::new(time, clip_time_a, from_clip.duration, comp_w, comp_h);
+                    let ctx_b =
+                        EvalContext::new(time, clip_time_b, to_clip.duration, comp_w, comp_h);
 
                     let mut sub_input_a = &self.texture_c;
                     let mut sub_output_a = &self.texture_d;
                     self.copy_texture(current_input, sub_input_a);
-                    self.render_clip_to_texture(from_clip, ctx_a, spec, &mut sub_input_a, &mut sub_output_a)?;
+                    self.render_clip_to_texture(
+                        from_clip,
+                        ctx_a,
+                        spec,
+                        &mut sub_input_a,
+                        &mut sub_output_a,
+                    )?;
                     self.copy_texture(sub_input_a, current_output);
 
                     let mut sub_input_b = &self.texture_c;
                     let mut sub_output_b = &self.texture_d;
                     self.copy_texture(current_input, sub_input_b);
-                    self.render_clip_to_texture(to_clip, ctx_b, spec, &mut sub_input_b, &mut sub_output_b)?;
+                    self.render_clip_to_texture(
+                        to_clip,
+                        ctx_b,
+                        spec,
+                        &mut sub_input_b,
+                        &mut sub_output_b,
+                    )?;
 
                     let transition_dest = sub_output_b;
                     let progress = ((time - *start).max(0.0) / tr.duration).clamp(0.0, 1.0);
-                    let tr_ctx = EvalContext::new(time, progress * tr.duration, tr.duration, comp_w, comp_h);
+                    let tr_ctx =
+                        EvalContext::new(time, progress * tr.duration, tr.duration, comp_w, comp_h);
 
                     self.dispatch_transition(
                         tr,
@@ -516,9 +531,11 @@ impl RenderContext {
     /// This is always the first step of each frame so that the composition
     /// starts from a clean slate.
     fn clear_canvas(&self, texture: &wgpu::Texture) {
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Clear Base Texture"),
-        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Clear Base Texture"),
+            });
         {
             let _render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Clear Render Pass"),
@@ -554,8 +571,11 @@ impl RenderContext {
         current_input: &mut &'a wgpu::Texture,
         current_output: &mut &'a wgpu::Texture,
     ) {
-        self.queue
-            .write_buffer(&self.compositor_params_buffer, 0, bytemuck::bytes_of(comp_params));
+        self.queue.write_buffer(
+            &self.compositor_params_buffer,
+            0,
+            bytemuck::bytes_of(comp_params),
+        );
 
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(label),
@@ -563,15 +583,21 @@ impl RenderContext {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&create_default_view(current_input)),
+                    resource: wgpu::BindingResource::TextureView(&create_default_view(
+                        current_input,
+                    )),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&create_default_view(media_texture)),
+                    resource: wgpu::BindingResource::TextureView(&create_default_view(
+                        media_texture,
+                    )),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&create_default_view(current_output)),
+                    resource: wgpu::BindingResource::TextureView(&create_default_view(
+                        current_output,
+                    )),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -580,9 +606,9 @@ impl RenderContext {
             ],
         });
 
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some(label),
-        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
         {
             let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(label),
@@ -736,11 +762,8 @@ impl RenderContext {
             resolved.measure(ctx.width as f32, ctx.height as f32, &self.font_assets);
             resolved.arrange(0.0, 0.0, ctx.width as f32, ctx.height as f32);
 
-            let mut dest_img = image::ImageBuffer::from_pixel(
-                ctx.width,
-                ctx.height,
-                image::Rgba([0, 0, 0, 0]),
-            );
+            let mut dest_img =
+                image::ImageBuffer::from_pixel(ctx.width, ctx.height, image::Rgba([0, 0, 0, 0]));
             resolved.rasterize(
                 &mut dest_img,
                 &self.font_assets,
@@ -789,14 +812,19 @@ impl RenderContext {
             children: None,
             padding: None,
             size: None,
-            text: params.text.as_ref().map(|s| serde_json::Value::String(s.clone())),
+            text: params
+                .text
+                .as_ref()
+                .map(|s| serde_json::Value::String(s.clone())),
             font: params.font.clone(),
             font_size: params.font_size.clone(),
-            color: params.color.as_ref().map(|c| serde_json::Value::from(c.to_vec())),
+            color: params
+                .color
+                .as_ref()
+                .map(|c| serde_json::Value::from(c.to_vec())),
             axes: params.axes.clone(),
         }
     }
-
 
     /// Dispatches an effect (either built-in or custom) using the unified compute layout.
     fn dispatch_effect<'a>(
@@ -826,8 +854,11 @@ impl RenderContext {
             height: ctx.height,
             _padding: [0, 0, 0],
         };
-        self.queue
-            .write_buffer(&self.engine_params_buffer, 0, bytemuck::bytes_of(&engine_params));
+        self.queue.write_buffer(
+            &self.engine_params_buffer,
+            0,
+            bytemuck::bytes_of(&engine_params),
+        );
 
         let custom_params_data = pack_effect_params(&self.registry, effect, ctx);
         self.queue
@@ -858,11 +889,15 @@ impl RenderContext {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&create_default_view(current_input)),
+                    resource: wgpu::BindingResource::TextureView(&create_default_view(
+                        current_input,
+                    )),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&create_default_view(current_output)),
+                    resource: wgpu::BindingResource::TextureView(&create_default_view(
+                        current_output,
+                    )),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -891,9 +926,11 @@ impl RenderContext {
             ],
         });
 
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some(&format!("Effect Dispatch: {}", shader_id)),
-        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some(&format!("Effect Dispatch: {}", shader_id)),
+            });
         {
             let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(&format!("Effect Compute Pass: {}", shader_id)),
@@ -1006,14 +1043,7 @@ impl RenderContext {
     ) -> Result<()> {
         for effect in effects {
             let shader_id = effect.shader.as_ref().unwrap_or(&effect.effect_type);
-            self.dispatch_effect(
-                effect,
-                shader_id,
-                ctx,
-                fps,
-                current_input,
-                current_output,
-            )?;
+            self.dispatch_effect(effect, shader_id, ctx, fps, current_input, current_output)?;
         }
         Ok(())
     }
@@ -1050,8 +1080,11 @@ impl RenderContext {
         );
 
         let custom_params_data = pack_transition_params(&self.registry, tr, ctx);
-        self.queue
-            .write_buffer(&self.transition_custom_params_buffer, 0, &custom_params_data);
+        self.queue.write_buffer(
+            &self.transition_custom_params_buffer,
+            0,
+            &custom_params_data,
+        );
 
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(&format!("Transition Bind Group: {}", shader_id)),
@@ -1080,9 +1113,11 @@ impl RenderContext {
             ],
         });
 
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some(&format!("Transition Dispatch: {}", shader_id)),
-        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some(&format!("Transition Dispatch: {}", shader_id)),
+            });
         {
             let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(&format!("Transition Compute Pass: {}", shader_id)),
@@ -1097,9 +1132,11 @@ impl RenderContext {
     }
 
     fn copy_texture(&self, source: &wgpu::Texture, destination: &wgpu::Texture) {
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Copy Texture"),
-        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Copy Texture"),
+            });
         encoder.copy_texture_to_texture(
             wgpu::ImageCopyTexture {
                 texture: source,
@@ -1140,10 +1177,16 @@ impl RenderContext {
     /// `premultiply_alpha_on_black` in `pipeline.rs`) because ffmpeg drops the
     /// alpha channel when converting to an opaque pixel format, and
     /// premultiplied RGB is exactly the result of flattening onto black.
-    fn readback_pixels(&self, source_texture: &wgpu::Texture, spec: &RenderSpec) -> Result<Vec<u8>> {
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Readback Encoder"),
-        });
+    fn readback_pixels(
+        &self,
+        source_texture: &wgpu::Texture,
+        spec: &RenderSpec,
+    ) -> Result<Vec<u8>> {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Readback Encoder"),
+            });
         encoder.copy_texture_to_buffer(
             wgpu::ImageCopyTexture {
                 texture: source_texture,
@@ -1218,10 +1261,22 @@ mod pack_tests {
 
         let buf = pack_custom_params(&params, EvalContext::clip_only(0.0, 1.0, 100, 100));
 
-        assert_eq!(&buf[0..4], bytemuck::bytes_of(&1.0f32), "scalar at offset 0");
+        assert_eq!(
+            &buf[0..4],
+            bytemuck::bytes_of(&1.0f32),
+            "scalar at offset 0"
+        );
         assert_eq!(&buf[4..8], &[0u8; 4], "padding before vec2");
-        assert_eq!(&buf[8..12], bytemuck::bytes_of(&2.0f32), "vec2.x at offset 8");
-        assert_eq!(&buf[12..16], bytemuck::bytes_of(&3.0f32), "vec2.y at offset 12");
+        assert_eq!(
+            &buf[8..12],
+            bytemuck::bytes_of(&2.0f32),
+            "vec2.x at offset 8"
+        );
+        assert_eq!(
+            &buf[12..16],
+            bytemuck::bytes_of(&3.0f32),
+            "vec2.y at offset 12"
+        );
     }
 
     /// `Timeline::build` must preserve per-track order and produce exactly the

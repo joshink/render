@@ -156,8 +156,7 @@ fn build_output(node: &KdlNode) -> Result<Value, String> {
         for c in children.nodes() {
             match c.name().value() {
                 "path" => {
-                    let p = first_string_arg(c)
-                        .ok_or("`output > path` needs a string value")?;
+                    let p = first_string_arg(c).ok_or("`output > path` needs a string value")?;
                     m.insert("path".into(), Value::String(p.to_string()));
                 }
                 "credentials" => {
@@ -165,7 +164,10 @@ fn build_output(node: &KdlNode) -> Result<Value, String> {
                     if let Some(cc) = c.children() {
                         for kv in cc.nodes() {
                             if let Some(v) = first_string_arg(kv) {
-                                cred.insert(kv.name().value().to_string(), Value::String(v.to_string()));
+                                cred.insert(
+                                    kv.name().value().to_string(),
+                                    Value::String(v.to_string()),
+                                );
                             }
                         }
                     }
@@ -238,9 +240,8 @@ fn build_track(node: &KdlNode, defs: &Defs, visiting: &mut Vec<String>) -> Resul
         let mut trans_idx = 0;
         for c in children.nodes() {
             if CLIP_TYPES.contains(&c.name().value()) {
-                clips.push(
-                    build_clip(c, defs, visiting).map_err(|e| format!("track `{id}`: {e}"))?,
-                );
+                clips
+                    .push(build_clip(c, defs, visiting).map_err(|e| format!("track `{id}`: {e}"))?);
             } else {
                 // Any non-clip node is treated as a shader-driven transition,
                 // so transition types stay open-ended.
@@ -392,7 +393,8 @@ fn build_clip(node: &KdlNode, defs: &Defs, visiting: &mut Vec<String>) -> Result
                     }
                 }
                 "enter" | "entrance" => {
-                    text_params.insert("entrance".into(), build_text_transition(c, defs, visiting)?);
+                    text_params
+                        .insert("entrance".into(), build_text_transition(c, defs, visiting)?);
                 }
                 "exit" => {
                     text_params.insert("exit".into(), build_text_transition(c, defs, visiting)?);
@@ -411,8 +413,7 @@ fn build_clip(node: &KdlNode, defs: &Defs, visiting: &mut Vec<String>) -> Result
 
     // Solid color.
     if clip_type == "solid" {
-        let color = color_prop
-            .ok_or_else(|| format!("solid clip `{id}` needs a `color=`"))?;
+        let color = color_prop.ok_or_else(|| format!("solid clip `{id}` needs a `color=`"))?;
         m.insert("solid_params".into(), serde_json::json!({ "color": color }));
     }
 
@@ -426,7 +427,11 @@ fn build_clip(node: &KdlNode, defs: &Defs, visiting: &mut Vec<String>) -> Result
     Ok(Value::Object(m))
 }
 
-fn build_transform(node: &KdlNode, defs: &Defs, visiting: &mut Vec<String>) -> Result<Value, String> {
+fn build_transform(
+    node: &KdlNode,
+    defs: &Defs,
+    visiting: &mut Vec<String>,
+) -> Result<Value, String> {
     if let Some(base) = use_base(node, defs, visiting, build_transform)? {
         return Ok(base);
     }
@@ -461,7 +466,10 @@ fn build_effect(node: &KdlNode, defs: &Defs, visiting: &mut Vec<String>) -> Resu
         return Ok(base);
     }
     let mut m = Map::new();
-    m.insert("type".into(), Value::String(node.name().value().to_string()));
+    m.insert(
+        "type".into(),
+        Value::String(node.name().value().to_string()),
+    );
     let mut params = Map::new();
     for (k, v) in properties(node) {
         match k {
@@ -500,10 +508,18 @@ fn build_text_transition(
     for (k, v) in properties(node) {
         match k {
             "use" => {}
-            "type" => { m.insert("type".into(), value_to_json(v.value())); }
-            "dur" | "duration" => { m.insert("duration".into(), value_to_json(v.value())); }
-            "delay" => { m.insert("delay".into(), value_to_json(v.value())); }
-            _ => { m.insert(k.to_string(), value_to_json(v.value())); }
+            "type" => {
+                m.insert("type".into(), value_to_json(v.value()));
+            }
+            "dur" | "duration" => {
+                m.insert("duration".into(), value_to_json(v.value()));
+            }
+            "delay" => {
+                m.insert("delay".into(), value_to_json(v.value()));
+            }
+            _ => {
+                m.insert(k.to_string(), value_to_json(v.value()));
+            }
         }
     }
     // start_transform child: `from { opacity=0; scale=0.5; rotation=10; offset 0 40 }`
@@ -563,9 +579,10 @@ fn build_layout_node(node: &KdlNode) -> Result<Value, String> {
             }
         }
         "spacer" => {
-            if let Some(size) = positional_args(node).into_iter().find(|v| {
-                v.as_integer().is_some() || v.as_float().is_some()
-            }) {
+            if let Some(size) = positional_args(node)
+                .into_iter()
+                .find(|v| v.as_integer().is_some() || v.as_float().is_some())
+            {
                 m.insert("size".into(), value_to_json(size));
             }
         }
@@ -574,14 +591,30 @@ fn build_layout_node(node: &KdlNode) -> Result<Value, String> {
 
     for (k, v) in properties(node) {
         match k {
-            "align" | "alignment" => { m.insert("alignment".into(), value_to_json(v.value())); }
-            "spacing" => { m.insert("spacing".into(), dynamic_from_prop(v)); }
-            "size" => { m.insert("size".into(), dynamic_from_prop(v)); }
-            "text" => { m.insert("text".into(), value_to_json(v.value())); }
-            "font" => { m.insert("font".into(), value_to_json(v.value())); }
-            "size_px" | "font_size" => { m.insert("font_size".into(), dynamic_from_prop(v)); }
-            "color" => { m.insert("color".into(), color_to_json(v.value())?); }
-            _ => { m.insert(k.to_string(), dynamic_from_prop(v)); }
+            "align" | "alignment" => {
+                m.insert("alignment".into(), value_to_json(v.value()));
+            }
+            "spacing" => {
+                m.insert("spacing".into(), dynamic_from_prop(v));
+            }
+            "size" => {
+                m.insert("size".into(), dynamic_from_prop(v));
+            }
+            "text" => {
+                m.insert("text".into(), value_to_json(v.value()));
+            }
+            "font" => {
+                m.insert("font".into(), value_to_json(v.value()));
+            }
+            "size_px" | "font_size" => {
+                m.insert("font_size".into(), dynamic_from_prop(v));
+            }
+            "color" => {
+                m.insert("color".into(), color_to_json(v.value())?);
+            }
+            _ => {
+                m.insert(k.to_string(), dynamic_from_prop(v));
+            }
         }
     }
     // `size` on a text node means font size; keep `size` as fixed extent only
@@ -630,9 +663,14 @@ fn build_axes(node: &KdlNode) -> Result<Value, String> {
 
 fn build_audio_track(node: &KdlNode) -> Result<Value, String> {
     let mut m = Map::new();
-    m.insert("id".into(), Value::String(
-        first_string_arg(node).ok_or("`audio_track` needs an id")?.to_string(),
-    ));
+    m.insert(
+        "id".into(),
+        Value::String(
+            first_string_arg(node)
+                .ok_or("`audio_track` needs an id")?
+                .to_string(),
+        ),
+    );
     if let Some(start) = property(node, "start") {
         m.insert("start".into(), value_to_json(start));
     }
@@ -640,9 +678,14 @@ fn build_audio_track(node: &KdlNode) -> Result<Value, String> {
     if let Some(children) = node.children() {
         for c in children.nodes() {
             let mut cm = Map::new();
-            cm.insert("id".into(), Value::String(
-                first_string_arg(c).ok_or("audio clip needs an id")?.to_string(),
-            ));
+            cm.insert(
+                "id".into(),
+                Value::String(
+                    first_string_arg(c)
+                        .ok_or("audio clip needs an id")?
+                        .to_string(),
+                ),
+            );
             for (k, v) in properties(c) {
                 let key = if k == "dur" { "duration" } else { k };
                 cm.insert(key.to_string(), value_to_json(v.value()));
@@ -656,18 +699,28 @@ fn build_audio_track(node: &KdlNode) -> Result<Value, String> {
 
 fn build_preset(node: &KdlNode, defs: &Defs, visiting: &mut Vec<String>) -> Result<Value, String> {
     let mut m = Map::new();
-    m.insert("name".into(), Value::String(
-        first_string_arg(node).ok_or("`preset` needs a name")?.to_string(),
-    ));
+    m.insert(
+        "name".into(),
+        Value::String(
+            first_string_arg(node)
+                .ok_or("`preset` needs a name")?
+                .to_string(),
+        ),
+    );
     let mut inputs: Vec<Value> = Vec::new();
     let mut filters: Vec<Value> = Vec::new();
     if let Some(children) = node.children() {
         for c in children.nodes() {
             if c.name().value() == "input" {
                 let mut im = Map::new();
-                im.insert("name".into(), Value::String(
-                    first_string_arg(c).ok_or("preset `input` needs a name")?.to_string(),
-                ));
+                im.insert(
+                    "name".into(),
+                    Value::String(
+                        first_string_arg(c)
+                            .ok_or("preset `input` needs a name")?
+                            .to_string(),
+                    ),
+                );
                 for (k, v) in properties(c) {
                     let key = if k == "default" { "defaultValue" } else { k };
                     im.insert(key.to_string(), value_to_json(v.value()));
@@ -784,7 +837,10 @@ fn padding_value(node: &KdlNode) -> Value {
 
 /// Collect a node's positional numeric args: one → scalar number, many → array.
 fn numeric_array(node: &KdlNode) -> Value {
-    let vals: Vec<Value> = positional_args(node).into_iter().map(value_to_json).collect();
+    let vals: Vec<Value> = positional_args(node)
+        .into_iter()
+        .map(value_to_json)
+        .collect();
     match vals.len() {
         1 => vals.into_iter().next().unwrap(),
         _ => Value::Array(vals),
@@ -810,9 +866,7 @@ fn hex_to_rgba(s: &str) -> Result<[f64; 4], String> {
             .map(|b| (b as f64) / 255.0)
             .map_err(|_| format!("invalid hex color `{s}`"))
     };
-    let comp = |a: char, b: char| -> Result<f64, String> {
-        parse(&format!("{a}{b}"))
-    };
+    let comp = |a: char, b: char| -> Result<f64, String> { parse(&format!("{a}{b}")) };
     let chars: Vec<char> = h.chars().collect();
     match chars.len() {
         3 => Ok([
@@ -917,7 +971,10 @@ fn value_to_json(v: &KdlValue) -> Value {
 }
 
 fn positional_entries(node: &KdlNode) -> Vec<&kdl::KdlEntry> {
-    node.entries().iter().filter(|e| e.name().is_none()).collect()
+    node.entries()
+        .iter()
+        .filter(|e| e.name().is_none())
+        .collect()
 }
 
 fn positional_args(node: &KdlNode) -> Vec<&KdlValue> {
@@ -938,20 +995,17 @@ fn properties(node: &KdlNode) -> Vec<(&str, &kdl::KdlEntry)> {
 fn property_entry<'a>(node: &'a KdlNode, key: &str) -> Option<&'a kdl::KdlEntry> {
     node.entries()
         .iter()
-        .filter(|e| e.name().map(|n| n.value()) == Some(key))
-        .last()
+        .rfind(|e| e.name().map(|n| n.value()) == Some(key))
 }
 
 fn property<'a>(node: &'a KdlNode, key: &str) -> Option<&'a KdlValue> {
-    node.entries()
-        .iter()
-        .filter(|e| e.name().map(|n| n.value()) == Some(key))
-        .map(|e| e.value())
-        .last()
+    property_entry(node, key).map(|e| e.value())
 }
 
 fn first_string_arg(node: &KdlNode) -> Option<&str> {
-    positional_args(node).into_iter().find_map(|v| v.as_string())
+    positional_args(node)
+        .into_iter()
+        .find_map(|v| v.as_string())
 }
 
 #[cfg(test)]
@@ -1048,7 +1102,10 @@ mod tests {
         "##;
         let v = transpile(src);
         let tr = &v["tracks"][0]["clips"][0]["transform"];
-        assert_eq!(tr["position"]["expression"], "[comp.width*0.85, comp.height*0.15]");
+        assert_eq!(
+            tr["position"]["expression"],
+            "[comp.width*0.85, comp.height*0.15]"
+        );
         assert_eq!(tr["scale"], 0.15);
         let kf = tr["opacity"].as_array().unwrap();
         assert_eq!(kf.len(), 4);
@@ -1085,7 +1142,10 @@ mod tests {
         let v = transpile(src);
         let m = &v["tracks"][0]["clips"][0];
         assert_eq!(m["transform"]["opacity"]["expression"], "clip_time*2");
-        assert_eq!(m["effects"][0]["params"]["factor"]["expression"], "1.0 + clip_time");
+        assert_eq!(
+            m["effects"][0]["params"]["factor"]["expression"],
+            "1.0 + clip_time"
+        );
         let axes = &v["tracks"][0]["clips"][1]["text_params"]["body"]["children"][0]["axes"];
         assert_eq!(axes["wght"]["expression"], "300.0 + 400.0 * sin(clip_time)");
         assert_valid(src);
@@ -1219,7 +1279,11 @@ mod tests {
         assert_eq!(clip["text_params"]["text"], "Hello");
         assert_eq!(clip["text_params"]["font"], "ui");
         assert_eq!(clip["text_params"]["font_size"], 72);
-        assert!(clip.get("params").is_none(), "unexpected clip params: {:?}", clip.get("params"));
+        assert!(
+            clip.get("params").is_none(),
+            "unexpected clip params: {:?}",
+            clip.get("params")
+        );
         assert_valid(src);
     }
 }

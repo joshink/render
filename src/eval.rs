@@ -71,7 +71,9 @@ impl Easing {
     pub fn apply(&self, progress: f32) -> f32 {
         match self {
             Easing::Named(name) => apply_named_easing(progress, name),
-            Easing::CubicBezier([x1, y1, x2, y2]) => cubic_bezier_ease(progress, *x1, *y1, *x2, *y2),
+            Easing::CubicBezier([x1, y1, x2, y2]) => {
+                cubic_bezier_ease(progress, *x1, *y1, *x2, *y2)
+            }
         }
     }
 }
@@ -684,7 +686,10 @@ mod tests {
             { "time": 1.0, "value": 1.0 }
         ]);
         let v = evaluate_float(&kf, ctx, 0.0);
-        assert!(approx(v, 0.25), "ease_in at midpoint should be 0.25, got {v}");
+        assert!(
+            approx(v, 0.25),
+            "ease_in at midpoint should be 0.25, got {v}"
+        );
 
         let kf_lin = serde_json::json!([
             { "time": 0.0, "value": 0.0 },
@@ -701,7 +706,10 @@ mod tests {
             { "time": 1.0, "value": 10.0 }
         ]);
         let v = evaluate_float(&kf, ctx, 0.0);
-        assert!(approx(v, 5.0), "linear bezier at midpoint should be 5.0, got {v}");
+        assert!(
+            approx(v, 5.0),
+            "linear bezier at midpoint should be 5.0, got {v}"
+        );
     }
 
     #[test]
@@ -713,7 +721,10 @@ mod tests {
 
         let v2_elem = serde_json::json!([{ "expression": "clip_time * 10.0" }, 20.0]);
         let out2e = evaluate_vec2(&v2_elem, ctx, [0.0, 0.0]);
-        assert!(approx(out2e[0], 5.0) && approx(out2e[1], 20.0), "got {out2e:?}");
+        assert!(
+            approx(out2e[0], 5.0) && approx(out2e[1], 20.0),
+            "got {out2e:?}"
+        );
 
         let v4 = serde_json::json!({ "expression": "[clip_time, 0.25, 0.5, 1.0]" });
         let out4 = evaluate_vec4(&v4, ctx, [0.0; 4]);

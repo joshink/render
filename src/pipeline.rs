@@ -145,8 +145,9 @@ pub fn apply_override(json: &mut serde_json::Value, path: &str, value_str: &str)
     } else if value_str == "null" {
         serde_json::Value::Null
     } else {
-        let s = if (value_str.starts_with('"') && value_str.ends_with('"')) ||
-                   (value_str.starts_with('\'') && value_str.ends_with('\'')) {
+        let s = if (value_str.starts_with('"') && value_str.ends_with('"'))
+            || (value_str.starts_with('\'') && value_str.ends_with('\''))
+        {
             &value_str[1..value_str.len() - 1]
         } else {
             value_str
@@ -179,7 +180,10 @@ pub fn apply_override(json: &mut serde_json::Value, path: &str, value_str: &str)
             }
             let map = current.as_object_mut().unwrap();
             if !map.contains_key(part) || !map.get(part).unwrap().is_object() {
-                map.insert(part.to_string(), serde_json::Value::Object(serde_json::Map::new()));
+                map.insert(
+                    part.to_string(),
+                    serde_json::Value::Object(serde_json::Map::new()),
+                );
             }
             current = map.get_mut(part).unwrap();
         }
@@ -248,8 +252,7 @@ pub fn resolve_asset_path(path: &str) -> std::path::PathBuf {
     }
 
     // If path starts with "library/", strip it and join with lib_path
-    if path.starts_with("library/") {
-        let stripped = &path["library/".len()..];
+    if let Some(stripped) = path.strip_prefix("library/") {
         let try_stripped = lib_path.join(stripped);
         if try_stripped.exists() {
             return try_stripped;
@@ -257,8 +260,7 @@ pub fn resolve_asset_path(path: &str) -> std::path::PathBuf {
     }
 
     // If path starts with "fonts/", strip it and join with lib_path/fonts/
-    if path.starts_with("fonts/") {
-        let stripped = &path["fonts/".len()..];
+    if let Some(stripped) = path.strip_prefix("fonts/") {
         let try_font = lib_path.join("fonts").join(stripped);
         if try_font.exists() {
             return try_font;
@@ -284,9 +286,15 @@ pub fn fetch_remote_assets(spec: &mut RenderSpec) -> Result<()> {
             Asset::Font { path, .. } => ("Font", path),
         };
         if path.starts_with("http://") || path.starts_with("https://") {
-            info!("Fetching remote {} asset '{}' from URL: {}", kind, asset_id, path);
+            info!(
+                "Fetching remote {} asset '{}' from URL: {}",
+                kind, asset_id, path
+            );
             *path = fetch_remote_url(path).map_err(|e| {
-                RenderError::Download(format!("Failed to fetch remote {} asset '{}': {}", kind, asset_id, e))
+                RenderError::Download(format!(
+                    "Failed to fetch remote {} asset '{}': {}",
+                    kind, asset_id, e
+                ))
             })?;
         }
     }
@@ -301,10 +309,19 @@ fn load_asset_images(spec: &RenderSpec) -> Result<HashMap<String, image::RgbaIma
         match asset {
             Asset::Image { path } | Asset::Video { path } => {
                 let img = image::open(path).map_err(|e| {
-                    RenderError::Asset(format!("Failed to load asset '{}' from {}: {}", asset_id, path, e))
+                    RenderError::Asset(format!(
+                        "Failed to load asset '{}' from {}: {}",
+                        asset_id, path, e
+                    ))
                 })?;
                 let img = img.to_rgba8();
-                info!("Loaded asset '{}' from {} ({}x{})", asset_id, path, img.width(), img.height());
+                info!(
+                    "Loaded asset '{}' from {} ({}x{})",
+                    asset_id,
+                    path,
+                    img.width(),
+                    img.height()
+                );
                 cpu_images.insert(asset_id.clone(), img);
             }
             Asset::Lut { path } => {
@@ -314,7 +331,10 @@ fn load_asset_images(spec: &RenderSpec) -> Result<HashMap<String, image::RgbaIma
                 })?;
                 info!(
                     "Loaded LUT asset '{}' from {:?} (atlas {}x{})",
-                    asset_id, resolved, atlas.width(), atlas.height()
+                    asset_id,
+                    resolved,
+                    atlas.width(),
+                    atlas.height()
                 );
                 cpu_images.insert(asset_id.clone(), atlas);
             }
@@ -331,7 +351,10 @@ fn load_font_assets(spec: &RenderSpec) -> Result<HashMap<String, Vec<u8>>> {
             let resolved_path = resolve_asset_path(path);
             let bytes = std::fs::read(&resolved_path).map_err(|e| {
                 RenderError::io(
-                    format!("Failed to read font asset '{}' from {:?}", asset_id, resolved_path),
+                    format!(
+                        "Failed to read font asset '{}' from {:?}",
+                        asset_id, resolved_path
+                    ),
                     e,
                 )
             })?;
@@ -352,7 +375,11 @@ fn load_font_assets(spec: &RenderSpec) -> Result<HashMap<String, Vec<u8>>> {
 
 /// One thread's cached GPU handle — `(device, queue, adapter_name)` — shared
 /// across the renders that thread runs.
-type GpuHandle = (std::sync::Arc<wgpu::Device>, std::sync::Arc<wgpu::Queue>, String);
+type GpuHandle = (
+    std::sync::Arc<wgpu::Device>,
+    std::sync::Arc<wgpu::Queue>,
+    String,
+);
 
 thread_local! {
     /// Per-thread GPU device cache. Adapter discovery and device creation cost
@@ -422,7 +449,11 @@ fn init_gpu() -> Result<GpuHandle> {
     ))
     .map_err(|e| RenderError::Gpu(format!("Failed to create GPU device: {}", e)))?;
 
-    Ok((std::sync::Arc::new(device), std::sync::Arc::new(queue), adapter_name))
+    Ok((
+        std::sync::Arc::new(device),
+        std::sync::Arc::new(queue),
+        adapter_name,
+    ))
 }
 
 // ─── GPU resources ────────────────────────────────────────────────────────────
@@ -521,7 +552,11 @@ fn create_gpu_resources(
 
     let transparent_texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Transparent Asset Texture"),
-        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -530,10 +565,23 @@ fn create_gpu_resources(
         view_formats: &[],
     });
     queue.write_texture(
-        wgpu::ImageCopyTexture { texture: &transparent_texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::ImageCopyTexture {
+            texture: &transparent_texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
         &[0, 0, 0, 0],
-        wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
-        wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        wgpu::ImageDataLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
     );
 
     let bytes_per_pixel = 4;
@@ -619,14 +667,14 @@ struct PipelineSet {
 fn collect_wgsl_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     if dir.exists() {
         if dir.is_file() {
-            if dir.extension().map_or(false, |ext| ext == "wgsl") {
+            if dir.extension().is_some_and(|ext| ext == "wgsl") {
                 out.push(dir.to_path_buf());
             }
         } else if dir.is_dir() {
             if let Ok(entries) = std::fs::read_dir(dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if path.is_file() && path.extension().map_or(false, |ext| ext == "wgsl") {
+                    if path.is_file() && path.extension().is_some_and(|ext| ext == "wgsl") {
                         out.push(path);
                     }
                 }
@@ -707,29 +755,39 @@ fn compile_pipelines(
     let mut registry = ShaderRegistry::default();
     let lib_path = get_library_path();
     let compositor_path = lib_path.join("compositor.wgsl");
-    let compositor_shader_str = std::fs::read_to_string(&compositor_path)
-        .map_err(|e| RenderError::io(format!("Failed to read compositor.wgsl from {:?}", compositor_path), e))?;
+    let compositor_shader_str = std::fs::read_to_string(&compositor_path).map_err(|e| {
+        RenderError::io(
+            format!("Failed to read compositor.wgsl from {:?}", compositor_path),
+            e,
+        )
+    })?;
 
     // Bindings: 0 = canvas (input), 1 = clip media texture, 2 = output,
     // 3 = CompositorParams uniform. Must match compositor.wgsl.
-    let compositor_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("Compositor Bind Group Layout"),
-        entries: &[
-            texture_entry(0),
-            texture_entry(1),
-            storage_texture_entry(2),
-            uniform_entry(3),
-        ],
-    });
+    let compositor_bind_group_layout =
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Compositor Bind Group Layout"),
+            entries: &[
+                texture_entry(0),
+                texture_entry(1),
+                storage_texture_entry(2),
+                uniform_entry(3),
+            ],
+        });
 
-    let compositor_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("Compositor Pipeline Layout"),
-        bind_group_layouts: &[&compositor_bind_group_layout],
-        push_constant_ranges: &[],
-    });
+    let compositor_pipeline_layout =
+        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Compositor Pipeline Layout"),
+            bind_group_layouts: &[&compositor_bind_group_layout],
+            push_constant_ranges: &[],
+        });
 
-    let compositor_pipeline =
-        compile_compute(device, "Compositor Pipeline", &compositor_shader_str, &compositor_pipeline_layout);
+    let compositor_pipeline = compile_compute(
+        device,
+        "Compositor Pipeline",
+        &compositor_shader_str,
+        &compositor_pipeline_layout,
+    );
 
     // Bindings: 0 = input, 1 = output, 2 = EngineParams uniform,
     // 3 = CustomParams uniform, 4 = depth map, 5 = feedback in,
@@ -739,19 +797,20 @@ fn compile_pipelines(
     //
     // The LUT atlas (7) is sampled with manual trilinear interpolation via
     // textureLoad, so no sampler is needed.
-    let effect_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("Effect Bind Group Layout"),
-        entries: &[
-            texture_entry(0),
-            storage_texture_entry(1),
-            uniform_entry(2),
-            uniform_entry(3),
-            texture_entry(4),
-            texture_entry(5),
-            storage_texture_entry(6),
-            texture_entry(7),
-        ],
-    });
+    let effect_bind_group_layout =
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Effect Bind Group Layout"),
+            entries: &[
+                texture_entry(0),
+                storage_texture_entry(1),
+                uniform_entry(2),
+                uniform_entry(3),
+                texture_entry(4),
+                texture_entry(5),
+                storage_texture_entry(6),
+                texture_entry(7),
+            ],
+        });
 
     let effect_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("Effect Pipeline Layout"),
@@ -762,22 +821,24 @@ fn compile_pipelines(
     // Bindings: 0 = "from" clip texture, 1 = "to" clip texture, 2 = output,
     // 3 = TransitionEngineParams uniform, 4 = custom params uniform. Must
     // match the transition-shader contract.
-    let transition_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("Transition Bind Group Layout"),
-        entries: &[
-            texture_entry(0),
-            texture_entry(1),
-            storage_texture_entry(2),
-            uniform_entry(3),
-            uniform_entry(4),
-        ],
-    });
+    let transition_bind_group_layout =
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Transition Bind Group Layout"),
+            entries: &[
+                texture_entry(0),
+                texture_entry(1),
+                storage_texture_entry(2),
+                uniform_entry(3),
+                uniform_entry(4),
+            ],
+        });
 
-    let transition_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("Transition Pipeline Layout"),
-        bind_group_layouts: &[&transition_bind_group_layout],
-        push_constant_ranges: &[],
-    });
+    let transition_pipeline_layout =
+        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Transition Pipeline Layout"),
+            bind_group_layouts: &[&transition_bind_group_layout],
+            push_constant_ranges: &[],
+        });
 
     // Scan default directories "library/effects/" and "library/transitions/" and --include paths
     let mut wgsl_files = Vec::new();
@@ -801,7 +862,8 @@ fn compile_pipelines(
     let mut custom_shader_pipelines = HashMap::new();
 
     for file_path in wgsl_files {
-        let file_stem = file_path.file_stem()
+        let file_stem = file_path
+            .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_string();
@@ -815,7 +877,9 @@ fn compile_pipelines(
         };
 
         // Robust transition detection checks containing directory first, then falls back to metadata sniffing
-        let is_in_transitions_dir = file_path.components().any(|c| c.as_os_str() == "transitions");
+        let is_in_transitions_dir = file_path
+            .components()
+            .any(|c| c.as_os_str() == "transitions");
         let is_transition = is_in_transitions_dir
             || transition_shaders.contains(&file_stem)
             || shader_str.contains("TransitionEngineParams")
@@ -824,26 +888,45 @@ fn compile_pipelines(
         if let Some(metadata_str) = extract_transition_metadata(&shader_str) {
             match serde_json::from_str::<TransitionMetadata>(&metadata_str) {
                 Ok(meta) => {
-                    info!("Loaded transition metadata: {} from {:?}", meta.transition_type, file_path);
+                    info!(
+                        "Loaded transition metadata: {} from {:?}",
+                        meta.transition_type, file_path
+                    );
                     let transition_type = meta.transition_type.clone();
                     registry.register_transition(meta);
 
-                    let pipeline = compile_compute(device, &transition_type, &shader_str, &transition_pipeline_layout);
+                    let pipeline = compile_compute(
+                        device,
+                        &transition_type,
+                        &shader_str,
+                        &transition_pipeline_layout,
+                    );
                     custom_shader_pipelines.insert(transition_type, pipeline);
                 }
                 Err(e) => {
-                    log::error!("Failed to parse transition metadata in {:?}: {}", file_path, e);
+                    log::error!(
+                        "Failed to parse transition metadata in {:?}: {}",
+                        file_path,
+                        e
+                    );
                 }
             }
         } else if let Some(metadata_str) = extract_metadata(&shader_str) {
             match serde_json::from_str::<EffectMetadata>(&metadata_str) {
                 Ok(meta) => {
-                    info!("Loaded effect metadata: {} from {:?}", meta.effect_type, file_path);
+                    info!(
+                        "Loaded effect metadata: {} from {:?}",
+                        meta.effect_type, file_path
+                    );
                     let effect_type = meta.effect_type.clone();
                     registry.register_effect(meta);
 
                     let is_tr = transition_shaders.contains(&effect_type) || is_transition;
-                    let layout = if is_tr { &transition_pipeline_layout } else { &effect_pipeline_layout };
+                    let layout = if is_tr {
+                        &transition_pipeline_layout
+                    } else {
+                        &effect_pipeline_layout
+                    };
                     let pipeline = compile_compute(device, &effect_type, &shader_str, layout);
                     custom_shader_pipelines.insert(effect_type, pipeline);
                 }
@@ -852,8 +935,15 @@ fn compile_pipelines(
                 }
             }
         } else {
-            info!("Compiling shader without metadata: {} from {:?}", file_stem, file_path);
-            let layout = if is_transition { &transition_pipeline_layout } else { &effect_pipeline_layout };
+            info!(
+                "Compiling shader without metadata: {} from {:?}",
+                file_stem, file_path
+            );
+            let layout = if is_transition {
+                &transition_pipeline_layout
+            } else {
+                &effect_pipeline_layout
+            };
             let pipeline = compile_compute(device, &file_stem, &shader_str, layout);
             custom_shader_pipelines.insert(file_stem.clone(), pipeline);
         }
@@ -864,8 +954,9 @@ fn compile_pipelines(
         if let Asset::Shader { path } = asset {
             if !custom_shader_pipelines.contains_key(asset_id) {
                 let resolved_path = resolve_asset_path(path);
-                let shader_str = std::fs::read_to_string(&resolved_path)
-                    .map_err(|e| RenderError::io(format!("Failed to read shader {:?}", resolved_path), e))?;
+                let shader_str = std::fs::read_to_string(&resolved_path).map_err(|e| {
+                    RenderError::io(format!("Failed to read shader {:?}", resolved_path), e)
+                })?;
 
                 if let Some(metadata_str) = extract_transition_metadata(&shader_str) {
                     if let Ok(meta) = serde_json::from_str::<TransitionMetadata>(&metadata_str) {
@@ -880,10 +971,18 @@ fn compile_pipelines(
                 let is_tr = transition_shaders.contains(asset_id)
                     || shader_str.contains("TransitionEngineParams")
                     || shader_str.contains("tex_to");
-                let layout = if is_tr { &transition_pipeline_layout } else { &effect_pipeline_layout };
+                let layout = if is_tr {
+                    &transition_pipeline_layout
+                } else {
+                    &effect_pipeline_layout
+                };
                 let pipeline = compile_compute(device, asset_id, &shader_str, layout);
                 custom_shader_pipelines.insert(asset_id.clone(), pipeline);
-                info!("Compiled spec-declared {} shader pipeline: {}", if is_tr { "transition" } else { "effect" }, asset_id);
+                info!(
+                    "Compiled spec-declared {} shader pipeline: {}",
+                    if is_tr { "transition" } else { "effect" },
+                    asset_id
+                );
             }
         }
     }
@@ -942,7 +1041,8 @@ fn build_ffmpeg_args(
             // aresample=async=1 rebases the post-adelay timestamps: a stream whose
             // leading silence is synthesized by adelay otherwise carries a PTS gap
             // the encoder/muxer can reject as non-monotonic. See the multi-clip arm.
-            filter_complex = format!(
+            filter_complex =
+                format!(
                 "[1:a]atrim={:.3}:{:.3},asetpts=PTS-STARTPTS,adelay={}|{},aresample=async=1[aout]",
                 trim_start, trim_start + duration, start_ms, start_ms
             );
@@ -952,7 +1052,12 @@ fn build_ffmpeg_args(
                 let start_ms = (start * 1000.0).round() as u32;
                 filter_complex.push_str(&format!(
                     "[{}:a]atrim={:.3}:{:.3},asetpts=PTS-STARTPTS,adelay={}|{}[a{}];",
-                    input_idx, trim_start, trim_start + duration, start_ms, start_ms, input_idx
+                    input_idx,
+                    trim_start,
+                    trim_start + duration,
+                    start_ms,
+                    start_ms,
+                    input_idx
                 ));
             }
             for idx in 0..audio_clips.len() {
@@ -969,7 +1074,10 @@ fn build_ffmpeg_args(
             // rejects as "non monotonically increasing dts" and aborts the encode —
             // surfacing upstream as a broken pipe on the raw-frame writer. The
             // resample regenerates a clean, monotonic PTS without moving any clip.
-            filter_complex.push_str(&format!("amix=inputs={}:normalize=0,aresample=async=1[aout]", audio_clips.len()));
+            filter_complex.push_str(&format!(
+                "amix=inputs={}:normalize=0,aresample=async=1[aout]",
+                audio_clips.len()
+            ));
         }
 
         ffmpeg_args.push("-filter_complex".to_string());
@@ -1001,7 +1109,9 @@ fn push_video_codec_args(ffmpeg_args: &mut Vec<String>, spec: &RenderSpec) {
     ffmpeg_args.push("-pix_fmt".to_string());
     ffmpeg_args.push("yuv420p".to_string());
 
-    let Some(encode) = spec.output.encode() else { return };
+    let Some(encode) = spec.output.encode() else {
+        return;
+    };
     if let Some(crf) = encode.crf {
         ffmpeg_args.push("-crf".to_string());
         ffmpeg_args.push(crf.to_string());
@@ -1042,7 +1152,9 @@ const HIGH_BITRATE_FLOOR_BPS: f64 = 4e6;
 /// every frame incompressible. Without this, that failure mode surfaces only
 /// as a mysteriously huge file long after the spec was written.
 fn report_encode_stats(path: &str, spec: &RenderSpec) {
-    let Ok(meta) = std::fs::metadata(path) else { return };
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
     let duration = spec.composition.duration as f64;
     if duration <= 0.0 {
         return;
@@ -1221,7 +1333,11 @@ fn run_render_loop(
     };
 
     let _temp_guard = TempFileGuard {
-        path: if is_remote { Some(render_output_path.clone()) } else { None },
+        path: if is_remote {
+            Some(render_output_path.clone())
+        } else {
+            None
+        },
     };
 
     let timeline = Timeline::build(spec);
@@ -1261,7 +1377,10 @@ fn run_render_loop(
 
         for frame in 0..num_frames {
             let time = frame as f32 / fps as f32;
-            progress(Progress::Rendering { frame, total_frames: num_frames });
+            progress(Progress::Rendering {
+                frame,
+                total_frames: num_frames,
+            });
 
             let frame_render_start = Instant::now();
             let mut unpadded_pixels = render_frame(time)?;
@@ -1269,7 +1388,9 @@ fn run_render_loop(
 
             if let Some(ref run_dir) = opts.debug_run_dir {
                 if spot_check_frames.contains_key(&frame) {
-                    let frame_save_path = run_dir.join("frames").join(format!("frame_{:04}.png", frame));
+                    let frame_save_path = run_dir
+                        .join("frames")
+                        .join(format!("frame_{:04}.png", frame));
                     image::save_buffer(
                         &frame_save_path,
                         &unpadded_pixels,
@@ -1315,7 +1436,10 @@ fn run_render_loop(
         report_encode_stats(&render_output_path, spec);
     } else {
         info!("Rendering single image...");
-        progress(Progress::Rendering { frame: 0, total_frames: 1 });
+        progress(Progress::Rendering {
+            frame: 0,
+            total_frames: 1,
+        });
         let frame_render_start = Instant::now();
         let unpadded_pixels = render_frame(0.0)?;
         *render_dur += frame_render_start.elapsed();
@@ -1351,7 +1475,10 @@ fn run_render_loop(
         return Ok(dest_path.to_string());
     }
 
-    info!("Uploading rendered output from {} to remote destination {}...", render_output_path, dest_path);
+    info!(
+        "Uploading rendered output from {} to remote destination {}...",
+        render_output_path, dest_path
+    );
     progress(Progress::Uploading);
     let upload_start = Instant::now();
 
@@ -1359,13 +1486,18 @@ fn run_render_loop(
     let upload_result = if dest_path.starts_with("http://") || dest_path.starts_with("https://") {
         upload_signed_url(&render_output_path, dest_path).map(|()| dest_path.to_string())
     } else if dest_path.starts_with("s3://") {
-        let (key, secret, region) = resolve_upload_creds(spec_creds, &opts.aws_key, &opts.aws_secret);
-        upload_s3(&render_output_path, dest_path, key, secret, region).map(|()| dest_path.to_string())
+        let (key, secret, region) =
+            resolve_upload_creds(spec_creds, &opts.aws_key, &opts.aws_secret);
+        upload_s3(&render_output_path, dest_path, key, secret, region)
+            .map(|()| dest_path.to_string())
     } else if dest_path.starts_with("gs://") {
-        let (key, secret, region) = resolve_upload_creds(spec_creds, &opts.gcs_key, &opts.gcs_secret);
-        upload_gcs(&render_output_path, dest_path, key, secret, region).map(|()| dest_path.to_string())
+        let (key, secret, region) =
+            resolve_upload_creds(spec_creds, &opts.gcs_key, &opts.gcs_secret);
+        upload_gcs(&render_output_path, dest_path, key, secret, region)
+            .map(|()| dest_path.to_string())
     } else if spec.output.is_mux() {
-        let (token_id, token_secret, _) = resolve_upload_creds(spec_creds, &opts.mux_token_id, &opts.mux_token_secret);
+        let (token_id, token_secret, _) =
+            resolve_upload_creds(spec_creds, &opts.mux_token_id, &opts.mux_token_secret);
         upload_mux(&render_output_path, token_id, token_secret)
     } else {
         Err(RenderError::Upload(format!(
@@ -1376,7 +1508,10 @@ fn run_render_loop(
 
     match upload_result {
         Ok(final_output) => {
-            info!("Upload completed successfully in {:?}", upload_start.elapsed());
+            info!(
+                "Upload completed successfully in {:?}",
+                upload_start.elapsed()
+            );
             Ok(final_output)
         }
         Err(e) => {
@@ -1428,7 +1563,10 @@ pub fn render(
     let spec = spec;
 
     info!("Initializing headless video rendering pipeline...");
-    info!("Composition size: {}x{}", spec.composition.width, spec.composition.height);
+    info!(
+        "Composition size: {}x{}",
+        spec.composition.width, spec.composition.height
+    );
 
     // ── Asset loading ────────────────────────────────────────────────────
     progress(Progress::LoadingAssets);
@@ -1472,7 +1610,10 @@ pub fn render(
             if frame >= num_frames && num_frames > 0 {
                 frame = num_frames - 1;
             }
-            spot_check_frames.entry(frame).or_insert_with(Vec::new).push((time, expl));
+            spot_check_frames
+                .entry(frame)
+                .or_default()
+                .push((time, expl));
         }
     }
 
@@ -1495,9 +1636,18 @@ pub fn render(
             view_formats: &[],
         });
         queue.write_texture(
-            wgpu::ImageCopyTexture { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::ImageCopyTexture {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
             img,
-            wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(4 * img.width()), rows_per_image: Some(img.height()) },
+            wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * img.width()),
+                rows_per_image: Some(img.height()),
+            },
             tex_size,
         );
         gpu_textures.insert(asset_id.clone(), tex);
@@ -1539,8 +1689,8 @@ pub fn render(
         readback_buffer: gpu_res.readback_buffer,
         bytes_per_row: gpu_res.bytes_per_row,
         texture_size: gpu_res.texture_size,
-        workgroups_x: (spec.composition.width + 15) / 16,
-        workgroups_y: (spec.composition.height + 15) / 16,
+        workgroups_x: spec.composition.width.div_ceil(16),
+        workgroups_y: spec.composition.height.div_ceil(16),
     };
 
     // Spec-load validation can't know which shaders exist (the library is
@@ -1636,7 +1786,9 @@ mod tests {
         }));
         let args = build_ffmpeg_args(&spec, &[], "out.mp4");
         let value_after = |flag: &str| {
-            args.iter().position(|a| a == flag).map(|i| args[i + 1].as_str())
+            args.iter()
+                .position(|a| a == flag)
+                .map(|i| args[i + 1].as_str())
         };
         assert_eq!(value_after("-crf"), Some("28"));
         assert_eq!(value_after("-preset"), Some("slow"));
@@ -1649,7 +1801,10 @@ mod tests {
         let spec = minimal_spec(serde_json::json!("out.mp4"));
         let args = build_ffmpeg_args(&spec, &[], "out.mp4");
         for flag in ["-crf", "-preset", "-maxrate", "-bufsize"] {
-            assert!(!args.iter().any(|a| a == flag), "unexpected {flag} in default args");
+            assert!(
+                !args.iter().any(|a| a == flag),
+                "unexpected {flag} in default args"
+            );
         }
     }
 

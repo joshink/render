@@ -47,8 +47,8 @@ impl Alignment {
 /// Fully evaluated layout tree for a specific frame time.
 pub struct ResolvedNode {
     pub r#type: ResolvedNodeType,
-    pub padding: [f32; 4], // [top, right, bottom, left]
-    pub frame: Rect,       // calculated outer rect (x, y, width, height) relative to parent
+    pub padding: [f32; 4],   // [top, right, bottom, left]
+    pub frame: Rect,         // calculated outer rect (x, y, width, height) relative to parent
     pub measured_size: Size, // preferred outer size of this node
 }
 
@@ -76,9 +76,9 @@ pub enum ResolvedNodeType {
         color: [f32; 4],
         axes: HashMap<String, f32>,
         alignment: Alignment,
-        lines: Vec<String>,    // pre-calculated wrapped lines
-        ascent: f32,           // font ascent in pixels
-        line_height: f32,      // font line height in pixels
+        lines: Vec<String>, // pre-calculated wrapped lines
+        ascent: f32,        // font ascent in pixels
+        line_height: f32,   // font line height in pixels
         normalized_coords: Vec<swash::NormalizedCoord>, // cached variation coords
     },
 }
@@ -107,7 +107,10 @@ pub fn compute_normalized_coords(
     for (i, axis) in font.variations().enumerate() {
         let tag_bytes = axis.tag().to_be_bytes();
         let tag_str = String::from_utf8_lossy(&tag_bytes).to_string();
-        let user_val = axes_map.get(&tag_str).copied().unwrap_or(axis.default_value());
+        let user_val = axes_map
+            .get(&tag_str)
+            .copied()
+            .unwrap_or(axis.default_value());
         let clamped = user_val.clamp(axis.min_value(), axis.max_value());
         let default = axis.default_value();
 
@@ -324,8 +327,14 @@ impl ResolvedNode {
                 // `lines` was seeded with the raw text in resolve; extract it
                 // for wrapping, then replace with the wrapped result.
                 let raw_text = lines.first().cloned().unwrap_or_default();
-                let (w, h, wrapped_lines) =
-                    measure_text(&raw_text, font_id, *font_size, axes, content_max_w, font_assets);
+                let (w, h, wrapped_lines) = measure_text(
+                    &raw_text,
+                    font_id,
+                    *font_size,
+                    axes,
+                    content_max_w,
+                    font_assets,
+                );
                 *lines = wrapped_lines;
 
                 // Get line metrics from the font and cache normalized coords
@@ -340,7 +349,8 @@ impl ResolvedNode {
                         font_ascent = metrics.ascent * scale;
                         // descent is positive in swash; add to get the
                         // full line-to-line distance.
-                        font_line_h = (metrics.ascent + metrics.descent.abs() + metrics.leading) * scale;
+                        font_line_h =
+                            (metrics.ascent + metrics.descent.abs() + metrics.leading) * scale;
                     }
                 }
                 *ascent = font_ascent;
@@ -353,9 +363,7 @@ impl ResolvedNode {
                 }
             }
             ResolvedNodeType::VStack {
-                spacing,
-                children,
-                ..
+                spacing, children, ..
             } => {
                 let mut h_max = 0.0f32;
                 let mut v_sum = 0.0f32;
@@ -373,9 +381,7 @@ impl ResolvedNode {
                 }
             }
             ResolvedNodeType::HStack {
-                spacing,
-                children,
-                ..
+                spacing, children, ..
             } => {
                 let mut h_sum = 0.0f32;
                 let mut v_max = 0.0f32;
@@ -413,7 +419,12 @@ impl ResolvedNode {
 
     /// Arrange Pass: Position each node within the parent bounds.
     pub fn arrange(&mut self, x: f32, y: f32, width: f32, height: f32) {
-        self.frame = Rect { x, y, width, height };
+        self.frame = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
 
         let content_x = x + self.padding[3];
         let content_y = y + self.padding[0];
@@ -532,11 +543,20 @@ impl ResolvedNode {
                         Alignment::TopLeft => (content_x, content_y),
                         Alignment::TopRight => (content_x + content_w - child_w, content_y),
                         Alignment::BottomLeft => (content_x, content_y + content_h - child_h),
-                        Alignment::BottomRight => (content_x + content_w - child_w, content_y + content_h - child_h),
+                        Alignment::BottomRight => (
+                            content_x + content_w - child_w,
+                            content_y + content_h - child_h,
+                        ),
                         Alignment::Top => (content_x + (content_w - child_w) * 0.5, content_y),
-                        Alignment::Bottom => (content_x + (content_w - child_w) * 0.5, content_y + content_h - child_h),
+                        Alignment::Bottom => (
+                            content_x + (content_w - child_w) * 0.5,
+                            content_y + content_h - child_h,
+                        ),
                         Alignment::Left => (content_x, content_y + (content_h - child_h) * 0.5),
-                        Alignment::Right => (content_x + content_w - child_w, content_y + (content_h - child_h) * 0.5),
+                        Alignment::Right => (
+                            content_x + content_w - child_w,
+                            content_y + (content_h - child_h) * 0.5,
+                        ),
                         Alignment::Center => (
                             content_x + (content_w - child_w) * 0.5,
                             content_y + (content_h - child_h) * 0.5,
@@ -580,11 +600,7 @@ impl ResolvedNode {
         self.rasterize_rec(dest, &mut state);
     }
 
-    fn rasterize_rec(
-        &self,
-        dest: &mut image::RgbaImage,
-        state: &mut RasterizeState,
-    ) {
+    fn rasterize_rec(&self, dest: &mut image::RgbaImage, state: &mut RasterizeState) {
         match &self.r#type {
             ResolvedNodeType::Spacer { .. } => {}
             ResolvedNodeType::VStack { children, .. }
@@ -843,12 +859,7 @@ fn rasterize_glyph(
             let cy_prime = glyph_cy + dy;
 
             // Bounding box of the transformed glyph
-            let corners = [
-                (gx, gy),
-                (gx + gw, gy),
-                (gx, gy + gh),
-                (gx + gw, gy + gh),
-            ];
+            let corners = [(gx, gy), (gx + gw, gy), (gx, gy + gh), (gx + gw, gy + gh)];
 
             let mut tx_min = f32::MAX;
             let mut tx_max = f32::MIN;
@@ -869,10 +880,18 @@ fn rasterize_glyph(
                 let tx = rot_x + cx_prime;
                 let ty = rot_y + cy_prime;
 
-                if tx < tx_min { tx_min = tx; }
-                if tx > tx_max { tx_max = tx; }
-                if ty < ty_min { ty_min = ty; }
-                if ty > ty_max { ty_max = ty; }
+                if tx < tx_min {
+                    tx_min = tx;
+                }
+                if tx > tx_max {
+                    tx_max = tx;
+                }
+                if ty < ty_min {
+                    ty_min = ty;
+                }
+                if ty > ty_max {
+                    ty_max = ty;
+                }
             }
 
             let dest_w = dest.width() as i32;
@@ -1120,12 +1139,7 @@ fn measure_text(
 /// Splits on `\n` for paragraphs, then `split_whitespace()` within each
 /// paragraph for consistent whitespace handling with the glyph-aware path.
 fn wrap_paragraphs_approx(text: &str, char_w: f32, max_width: f32) -> (f32, Vec<String>) {
-    wrap_words(
-        text,
-        |word| word.len() as f32 * char_w,
-        char_w,
-        max_width,
-    )
+    wrap_words(text, |word| word.len() as f32 * char_w, char_w, max_width)
 }
 
 impl ResolvedNode {
@@ -1296,7 +1310,10 @@ mod tests {
         let (ent1, ex1) = get_character_progress(5, 1, 1, &state);
         assert_eq!(ent0, 1.0);
         assert_eq!(ent1, 1.0);
-        assert!(ex0 > ex1, "first word should exit before last word (ex0={ex0}, ex1={ex1})");
+        assert!(
+            ex0 > ex1,
+            "first word should exit before last word (ex0={ex0}, ex1={ex1})"
+        );
         let (_, ex_oob) = get_character_progress(99, 99, 0, &state);
         assert!((0.0..=1.0).contains(&ex_oob));
     }
@@ -1405,4 +1422,3 @@ mod tests {
         }
     }
 }
-

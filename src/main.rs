@@ -46,7 +46,11 @@ static LOGGER: DualLogger = DualLogger {
 // ─── CLI argument parsing ─────────────────────────────────────────────────────
 
 #[derive(clap::Parser, Debug)]
-#[command(name = "render", version = "0.1.0", about = "Headless GPU-accelerated video rendering engine")]
+#[command(
+    name = "render",
+    version = "0.1.0",
+    about = "Headless GPU-accelerated video rendering engine"
+)]
 struct Opts {
     #[command(subcommand)]
     command: Option<Command>,
@@ -206,7 +210,13 @@ fn main() {
         debug_run_dir: None,
     };
 
-    if let Some(Command::Serve { host, port, concurrency, queue_capacity }) = opts.command {
+    if let Some(Command::Serve {
+        host,
+        port,
+        concurrency,
+        queue_capacity,
+    }) = opts.command
+    {
         if let Err(e) = serve(ServeOptions {
             host,
             port,
@@ -229,7 +239,9 @@ fn run_once(opts: Opts, mut render_options: RenderOptions) {
     let start_time = Instant::now();
 
     let spec_path = opts.input.or(opts.positional_input).unwrap_or_else(|| {
-        eprintln!("Error: Missing input spec file path. Use -i/--input or pass as a positional argument.");
+        eprintln!(
+            "Error: Missing input spec file path. Use -i/--input or pass as a positional argument."
+        );
         std::process::exit(1);
     });
 
@@ -256,13 +268,19 @@ fn run_once(opts: Opts, mut render_options: RenderOptions) {
         if let Some(pos) = kv.find('=') {
             overrides.push((kv[..pos].to_string(), kv[pos + 1..].to_string()));
         } else {
-            eprintln!("Error: Invalid format for --set, expected key=value, got: {}", kv);
+            eprintln!(
+                "Error: Invalid format for --set, expected key=value, got: {}",
+                kv
+            );
             std::process::exit(1);
         }
     }
 
     // ── Debug setup ──────────────────────────────────────────────────────
-    let run_dir_path = opts.debug.as_ref().map(|d| resolve_debug_run_dir(d, &spec_path));
+    let run_dir_path = opts
+        .debug
+        .as_ref()
+        .map(|d| resolve_debug_run_dir(d, &spec_path));
     if let Some(ref run_dir) = run_dir_path {
         setup_logging(run_dir);
     }
@@ -295,7 +313,10 @@ fn run_once(opts: Opts, mut render_options: RenderOptions) {
 
     if opts.emit_json {
         sort_value_keyframes(&mut spec_value);
-        println!("{}", serde_json::to_string_pretty(&spec_value).expect("Failed to serialize spec"));
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&spec_value).expect("Failed to serialize spec")
+        );
         return;
     }
 

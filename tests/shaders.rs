@@ -18,8 +18,13 @@ fn validate_wgsl(path: &Path) {
     let source = std::fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("Failed to read {:?}: {}", path, e));
 
-    let module = naga::front::wgsl::parse_str(&source)
-        .unwrap_or_else(|e| panic!("WGSL parse error in {:?}:\n{}", path, e.emit_to_string(&source)));
+    let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| {
+        panic!(
+            "WGSL parse error in {:?}:\n{}",
+            path,
+            e.emit_to_string(&source)
+        )
+    });
 
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
@@ -118,7 +123,11 @@ fn library_shader_sources(subdir: &str) -> Vec<(PathBuf, String)> {
             sources.push((path, source));
         }
     }
-    assert!(!sources.is_empty(), "No .wgsl files found under library/{}/", subdir);
+    assert!(
+        !sources.is_empty(),
+        "No .wgsl files found under library/{}/",
+        subdir
+    );
     sources
 }
 
@@ -161,7 +170,10 @@ fn param_contract_violations(path: &Path, source: &str) -> Vec<String> {
             match serde_json::from_str::<render::config::EffectMetadata>(&json) {
                 Ok(meta) => Some(meta.params),
                 Err(e) => {
-                    violations.push(format!("{:?}: EFFECTS_METADATA does not parse: {}", path, e));
+                    violations.push(format!(
+                        "{:?}: EFFECTS_METADATA does not parse: {}",
+                        path, e
+                    ));
                     None
                 }
             }
@@ -169,7 +181,10 @@ fn param_contract_violations(path: &Path, source: &str) -> Vec<String> {
             match serde_json::from_str::<render::config::TransitionMetadata>(&json) {
                 Ok(meta) => Some(meta.params),
                 Err(e) => {
-                    violations.push(format!("{:?}: TRANSITION_METADATA does not parse: {}", path, e));
+                    violations.push(format!(
+                        "{:?}: TRANSITION_METADATA does not parse: {}",
+                        path, e
+                    ));
                     None
                 }
             }
@@ -220,7 +235,8 @@ fn all_library_shaders_parse_and_validate() {
     let mut checked = 0;
     let mut stack = vec![library_dir()];
     while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("read_dir {:?}: {}", dir, e)) {
+        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("read_dir {:?}: {}", dir, e))
+        {
             let path = entry.expect("dir entry").path();
             if path.is_dir() {
                 stack.push(path);

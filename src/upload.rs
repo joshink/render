@@ -49,10 +49,7 @@ pub fn upload_signed_url(local_path: &str, url: &str) -> Result<()> {
 
     // ureq 2.x returns Err(Error::Status(code, response)) for non-2xx responses,
     // so we must match on the error variant to extract the response body.
-    match ureq::put(url)
-        .set("Content-Type", content_type)
-        .send(file)
-    {
+    match ureq::put(url).set("Content-Type", content_type).send(file) {
         Ok(response) => {
             log::info!("Upload successful. Status code: {}", response.status());
             Ok(())
@@ -80,8 +77,7 @@ fn error_body(response: ureq::Response) -> String {
 /// auth header for the Mux API. Implemented inline to avoid pulling base64 in
 /// as a direct dependency.
 fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
@@ -90,8 +86,16 @@ fn base64_encode(input: &[u8]) -> String {
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(TABLE[((n >> 18) & 63) as usize] as char);
         out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -173,22 +177,29 @@ pub fn upload_mux(
         }
     };
 
-    let resp_body = create_resp
-        .into_string()
-        .map_err(|e| RenderError::Upload(format!("Failed to read Mux create-upload response: {}", e)))?;
-    let json: serde_json::Value = serde_json::from_str(&resp_body)
-        .map_err(|e| RenderError::Upload(format!("Failed to parse Mux create-upload response: {}", e)))?;
+    let resp_body = create_resp.into_string().map_err(|e| {
+        RenderError::Upload(format!("Failed to read Mux create-upload response: {}", e))
+    })?;
+    let json: serde_json::Value = serde_json::from_str(&resp_body).map_err(|e| {
+        RenderError::Upload(format!("Failed to parse Mux create-upload response: {}", e))
+    })?;
 
     let put_url = json["data"]["url"]
         .as_str()
         .ok_or_else(|| {
-            RenderError::Upload(format!("Mux create-upload response missing data.url: {}", json))
+            RenderError::Upload(format!(
+                "Mux create-upload response missing data.url: {}",
+                json
+            ))
         })?
         .to_string();
     let upload_id = json["data"]["id"]
         .as_str()
         .ok_or_else(|| {
-            RenderError::Upload(format!("Mux create-upload response missing data.id: {}", json))
+            RenderError::Upload(format!(
+                "Mux create-upload response missing data.id: {}",
+                json
+            ))
         })?
         .to_string();
 
@@ -198,7 +209,10 @@ pub fn upload_mux(
     let file = File::open(local_path)
         .map_err(|e| RenderError::io(format!("Failed to open local file {}", local_path), e))?;
 
-    match ureq::put(&put_url).set("Content-Type", "video/mp4").send(file) {
+    match ureq::put(&put_url)
+        .set("Content-Type", "video/mp4")
+        .send(file)
+    {
         Ok(response) => {
             log::info!("Mux upload successful. Status code: {}", response.status());
         }
@@ -230,7 +244,8 @@ pub fn upload_mux(
             log::warn!(
                 "Mux upload {} accepted, but asset_id not yet assigned. \
                  Poll GET /video/v1/uploads/{} to retrieve it.",
-                upload_id, upload_id
+                upload_id,
+                upload_id
             );
             // Fall back to the upload id so the caller has a handle to poll.
             Ok(format!("upload:{}", upload_id))
@@ -251,7 +266,11 @@ fn fetch_mux_asset_id(auth: &str, upload_id: &str) -> Option<String> {
         let resp = match ureq::get(&url).set("Authorization", auth).call() {
             Ok(resp) => resp,
             Err(e) => {
-                log::warn!("Mux upload status check failed (attempt {}): {}", attempt + 1, e);
+                log::warn!(
+                    "Mux upload status check failed (attempt {}): {}",
+                    attempt + 1,
+                    e
+                );
                 continue;
             }
         };
@@ -300,7 +319,9 @@ fn stream_put_to_bucket(
     // If the bucket name contains dots (e.g. "my.bucket.name"), TLS cert
     // validation will fail. Use `.with_path_style()` on the Bucket if needed.
     let bucket = Bucket::new(bucket_name, region, credentials).map_err(|e| {
-        RenderError::Upload(format!("Failed to initialize {label} bucket '{bucket_name}': {e}"))
+        RenderError::Upload(format!(
+            "Failed to initialize {label} bucket '{bucket_name}': {e}"
+        ))
     })?;
 
     log::info!(
@@ -361,7 +382,10 @@ pub fn upload_s3(
         .unwrap_or_else(|| "us-east-1".to_string());
 
     let region = resolved_region.parse::<Region>().map_err(|e| {
-        RenderError::Upload(format!("Failed to parse S3 region '{}': {}", resolved_region, e))
+        RenderError::Upload(format!(
+            "Failed to parse S3 region '{}': {}",
+            resolved_region, e
+        ))
     })?;
 
     stream_put_to_bucket(
@@ -469,6 +493,9 @@ mod tests {
     fn test_mux_rejects_non_video() {
         let res = upload_mux("output.png", Some("id".into()), Some("secret".into()));
         assert!(res.is_err());
-        assert!(res.unwrap_err().to_string().contains("Mux only ingests video"));
+        assert!(res
+            .unwrap_err()
+            .to_string()
+            .contains("Mux only ingests video"));
     }
 }

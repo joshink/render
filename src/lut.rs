@@ -54,14 +54,16 @@ pub fn load_lut_atlas(path: &Path) -> Result<image::RgbaImage> {
     let lut = if is_cube {
         let text = std::fs::read_to_string(path)
             .map_err(|e| RenderError::io(format!("Failed to read LUT file {:?}", path), e))?;
-        parse_cube(&text)
-            .map_err(|e| RenderError::Asset(format!("Failed to parse .cube LUT {:?}: {}", path, e)))?
+        parse_cube(&text).map_err(|e| {
+            RenderError::Asset(format!("Failed to parse .cube LUT {:?}: {}", path, e))
+        })?
     } else {
         let img = image::open(path)
             .map_err(|e| RenderError::Asset(format!("Failed to open HALD LUT {:?}: {}", path, e)))?
             .to_rgba8();
-        parse_hald(&img)
-            .map_err(|e| RenderError::Asset(format!("Failed to parse HALD LUT {:?}: {}", path, e)))?
+        parse_hald(&img).map_err(|e| {
+            RenderError::Asset(format!("Failed to parse HALD LUT {:?}: {}", path, e))
+        })?
     };
 
     Ok(build_atlas(&lut))
@@ -89,8 +91,8 @@ fn parse_cube(text: &str) -> std::result::Result<Lut3d, String> {
                 size_1d = Some(parse_usize(tok.next(), "LUT_1D_SIZE", line_no)?);
             }
             // Metadata / domain directives we intentionally ignore (domain is [0,1]).
-            "TITLE" | "DOMAIN_MIN" | "DOMAIN_MAX" | "LUT_3D_INPUT_RANGE"
-            | "LUT_1D_INPUT_RANGE" => {}
+            "TITLE" | "DOMAIN_MIN" | "DOMAIN_MAX" | "LUT_3D_INPUT_RANGE" | "LUT_1D_INPUT_RANGE" => {
+            }
             _ => {
                 // A data row: three floats. Anything else is unexpected.
                 let r: f32 = head
@@ -181,7 +183,10 @@ fn parse_cube(text: &str) -> std::result::Result<Lut3d, String> {
                 }
             }
         }
-        return Ok(Lut3d { size: cube_size, data });
+        return Ok(Lut3d {
+            size: cube_size,
+            data,
+        });
     }
 
     Err("missing LUT_3D_SIZE / LUT_1D_SIZE directive".to_string())
@@ -192,7 +197,9 @@ fn parse_cube(text: &str) -> std::result::Result<Lut3d, String> {
 fn parse_hald(img: &image::RgbaImage) -> std::result::Result<Lut3d, String> {
     let total = (img.width() as usize) * (img.height() as usize);
     let size = (total as f64).cbrt().round() as usize;
-    if size < 2 || size > MAX_LUT_3D_SIZE || size.checked_mul(size).and_then(|s| s.checked_mul(size)) != Some(total) {
+    if !(2..=MAX_LUT_3D_SIZE).contains(&size)
+        || size.checked_mul(size).and_then(|s| s.checked_mul(size)) != Some(total)
+    {
         return Err(format!(
             "image {}x{} ({} px) is not a supported cubic HALD CLUT (cube size must be 2..={})",
             img.width(),
@@ -234,7 +241,11 @@ fn to_u8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-fn parse_usize(tok: Option<&str>, name: &str, line_no: usize) -> std::result::Result<usize, String> {
+fn parse_usize(
+    tok: Option<&str>,
+    name: &str,
+    line_no: usize,
+) -> std::result::Result<usize, String> {
     tok.ok_or_else(|| format!("line {}: {} missing value", line_no, name))?
         .parse()
         .map_err(|_| format!("line {}: {} has invalid value", line_no, name))
@@ -269,7 +280,7 @@ LUT_3D_SIZE 2
 
         let atlas = build_atlas(&lut);
         assert_eq!((atlas.width(), atlas.height()), (4, 2)); // size*size × size
-        // (r,g,b) -> atlas pixel (b*size + r, g)
+                                                             // (r,g,b) -> atlas pixel (b*size + r, g)
         assert_eq!(atlas.get_pixel(0, 0).0, [255, 255, 255, 255]); // (0,0,0)
         assert_eq!(atlas.get_pixel(3, 1).0, [0, 0, 0, 255]); // (1,1,1)
     }

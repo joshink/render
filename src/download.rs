@@ -52,11 +52,14 @@ pub fn fetch_remote_url(url: &str) -> Result<String> {
         return Ok(cache_path.to_string_lossy().to_string());
     }
 
-    info!("Cache miss, downloading remote URL: {} -> {:?}", url, cache_path);
+    info!(
+        "Cache miss, downloading remote URL: {} -> {:?}",
+        url, cache_path
+    );
 
-    let response = ureq::get(url)
-        .call()
-        .map_err(|e| RenderError::Download(format!("HTTP request failed for URL {}: {}", url, e)))?;
+    let response = ureq::get(url).call().map_err(|e| {
+        RenderError::Download(format!("HTTP request failed for URL {}: {}", url, e))
+    })?;
 
     // Download to a unique temp file and rename into place: concurrent
     // fetches of the same URL must never observe (or serve) a half-written
@@ -93,7 +96,8 @@ fn evict_cache_overflow(cache_dir: &Path, max_bytes: u64) {
         Err(e) => {
             log::warn!(
                 "Failed to read asset cache dir {:?} for eviction ({}); cache may grow unbounded",
-                cache_dir, e
+                cache_dir,
+                e
             );
             return;
         }

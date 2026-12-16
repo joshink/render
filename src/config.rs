@@ -742,9 +742,9 @@ impl RenderSpec {
 
                 if let Some(asset_id) = &clip.asset {
                     match self.assets.get(asset_id) {
-                        None => errors.push(format!(
-                            "{context}: references unknown asset '{asset_id}'"
-                        )),
+                        None => {
+                            errors.push(format!("{context}: references unknown asset '{asset_id}'"))
+                        }
                         Some(asset) => {
                             if clip.clip_type == ClipType::Media
                                 && !matches!(asset, Asset::Video { .. } | Asset::Image { .. })
@@ -779,8 +779,7 @@ impl RenderSpec {
                 }
                 for (field, target) in [("from", &tr.from), ("to", &tr.to)] {
                     if !clip_ids.contains(target.as_str()) {
-                        let listed: Vec<&str> =
-                            track.clips.iter().map(|c| c.id.as_str()).collect();
+                        let listed: Vec<&str> = track.clips.iter().map(|c| c.id.as_str()).collect();
                         errors.push(format!(
                             "track '{}': transition '{}' `{field}` references unknown clip '{target}' (clips in track: {})",
                             track.id,
@@ -1008,7 +1007,12 @@ impl RenderSpec {
     }
 
     /// Recursively expands all presets in a list of effects into concrete effects.
-    pub fn expand_effects(&self, effects: &[Effect], ctx: EvalContext, depth: usize) -> Vec<Effect> {
+    pub fn expand_effects(
+        &self,
+        effects: &[Effect],
+        ctx: EvalContext,
+        depth: usize,
+    ) -> Vec<Effect> {
         if depth > 5 {
             log::error!("Preset nesting exceeded depth 5; dropping the remaining effects");
             return Vec::new();
@@ -1133,13 +1137,10 @@ impl RenderSpec {
             for clip in &track.clips {
                 if clip.clip_type == ClipType::Media {
                     if let Some(ref asset_id) = clip.asset {
-                        if let Some(asset) = self.assets.get(asset_id) {
-                            match asset {
-                                Asset::Image { path } | Asset::Video { path } => {
-                                    return Some(path.clone())
-                                }
-                                _ => {}
-                            }
+                        if let Some(Asset::Image { path } | Asset::Video { path }) =
+                            self.assets.get(asset_id)
+                        {
+                            return Some(path.clone());
                         }
                     }
                 }
@@ -1435,7 +1436,10 @@ mod validation_tests {
         let err = spec_from(json).validate().unwrap_err().to_string();
         assert!(err.contains("width and height must be positive"), "{err}");
         assert!(err.contains("fps must be positive"), "{err}");
-        assert!(err.contains("duration must be a finite non-negative"), "{err}");
+        assert!(
+            err.contains("duration must be a finite non-negative"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1461,7 +1465,10 @@ mod validation_tests {
             "clips": [{ "id": "a", "type": "media", "asset": "nope", "duration": 1.0 }]
         }])));
         let err = spec.validate().unwrap_err().to_string();
-        assert!(err.contains("clip 'a'") && err.contains("unknown asset 'nope'"), "{err}");
+        assert!(
+            err.contains("clip 'a'") && err.contains("unknown asset 'nope'"),
+            "{err}"
+        );
     }
 
     #[test]
