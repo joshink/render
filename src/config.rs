@@ -214,11 +214,15 @@ impl OutputConfig {
     /// than on the local filesystem.
     pub fn is_remote(&self) -> bool {
         let p = self.path();
-        REMOTE_SCHEMES.iter().any(|scheme| p.starts_with(scheme))
+        REMOTE_SCHEMES.iter().any(|scheme| {
+            p.get(..scheme.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+        })
     }
 
     pub fn is_mux(&self) -> bool {
-        self.path().starts_with("mux://")
+        let p = self.path();
+        p.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("mux://"))
     }
 
     /// Infers the output format from the destination path (or `mux://`).

@@ -11,7 +11,7 @@
 //! forwards these to SSE subscribers).
 
 use crate::config::*;
-use crate::download::fetch_remote_url_checked;
+use crate::download::{fetch_remote_url_checked, is_http_url};
 use crate::engine::{
     CompiledShader, RenderContext, RenderTexture, Timeline, CUSTOM_PARAMS_BUFFER_SIZE,
     UNIFORM_SLAB_SIZE,
@@ -453,7 +453,7 @@ fn fetch_remote_assets_checked(
         }
         let kind = asset.kind_name();
         let path = asset.path_mut();
-        if path.starts_with("http://") || path.starts_with("https://") {
+        if is_http_url(path) {
             info!(
                 "Fetching remote {} asset '{}' from URL: {}",
                 kind, asset_id, path
@@ -1986,7 +1986,7 @@ fn run_render_loop(
     let upload_start = Instant::now();
 
     let spec_creds = spec.output.credentials();
-    let upload_result = if dest_path.starts_with("http://") || dest_path.starts_with("https://") {
+    let upload_result = if is_http_url(dest_path) {
         upload_signed_url_checked(&render_output_path, dest_path, opts.block_private_urls)
             .map(|()| dest_path.to_string())
     } else if dest_path.starts_with("s3://") {

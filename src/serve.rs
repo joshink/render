@@ -28,7 +28,7 @@
 //! See its doc comment for why this is sound here.
 
 use crate::config::{RenderSpec, REMOTE_SCHEMES};
-use crate::download::validate_public_url;
+use crate::download::{is_http_url, validate_public_url, SafePublicResolver};
 use crate::error::{RenderError, Result};
 use crate::pipeline::{self, Progress, RenderOptions};
 use axum::extract::{Path, Query, State};
@@ -52,6 +52,12 @@ const JOB_RETENTION: Duration = Duration::from_secs(15 * 60);
 
 /// How often the janitor sweeps for expired jobs.
 const JANITOR_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Maximum pending webhook deliveries queued before dropping excess callbacks.
+const WEBHOOK_QUEUE_CAPACITY: usize = 128;
+
+/// Fixed worker count for asynchronous completion webhook deliveries.
+const WEBHOOK_WORKERS: usize = 2;
 
 /// Server-mode composition safety caps (reject extreme dimensions or frame
 /// counts with 422 before allocating GPU textures or spinning up workers).
@@ -172,11 +178,20 @@ type Registry = Arc<Mutex<HashMap<String, JobEntry>>>;
 /// the janitor thread.
 type ExpiryQueue = Arc<Mutex<VecDeque<(Instant, String)>>>;
 
+struct WebhookTask {
+    url: String,
+    state: JobState,
+    block_private_urls: bool,
+}
+
+type WebhookSender = mpsc::SyncSender<WebhookTask>;
+
 #[derive(Clone)]
 struct AppState {
     registry: Registry,
     expiry: ExpiryQueue,
     queue: mpsc::SyncSender<QueueItem>,
+    webhook_tx: WebhookSender,
     shutdown: watch::Receiver<bool>,
     api_key: Option<Arc<String>>,
     allow_private_urls: bool,
@@ -230,10 +245,22 @@ fn build_router(state: AppState) -> Router {
 pub fn serve(opts: ServeOptions) -> Result<()> {
     let (queue_tx, queue_rx) = mpsc::sync_channel::<QueueItem>(opts.queue_capacity.max(1));
     let queue_rx = Arc::new(Mutex::new(queue_rx));
+    let (webhook_tx, webhook_rx) = mpsc::sync_channel::<WebhookTask>(WEBHOOK_QUEUE_CAPACITY);
+    let webhook_rx = Arc::new(Mutex::new(webhook_rx));
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
     let expiry: ExpiryQueue = Arc::new(Mutex::new(VecDeque::new()));
     let shutting_down = Arc::new(AtomicBool::new(false));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let mut webhook_handles = Vec::with_capacity(WEBHOOK_WORKERS);
+    for idx in 0..WEBHOOK_WORKERS {
+        let rx = Arc::clone(&webhook_rx);
+        let handle = std::thread::Builder::new()
+            .name(format!("webhook-worker-{}", idx))
+            .spawn(move || webhook_worker_loop(rx))
+            .map_err(|e| RenderError::io("Failed to spawn webhook worker", e))?;
+        webhook_handles.push(handle);
+    }
 
     let workers = opts.concurrency.max(1);
     let allow_private_urls = opts.allow_private_urls;
@@ -246,6 +273,7 @@ pub fn serve(opts: ServeOptions) -> Result<()> {
         let queue_rx = Arc::clone(&queue_rx);
         let render_opts = base_render_opts.clone();
         let expiry = Arc::clone(&expiry);
+        let webhook_tx = webhook_tx.clone();
         let shutting_down = Arc::clone(&shutting_down);
         let handle = std::thread::Builder::new()
             .name(format!("render-worker-{}", worker_id))
@@ -255,6 +283,7 @@ pub fn serve(opts: ServeOptions) -> Result<()> {
                     queue_rx,
                     render_opts,
                     expiry,
+                    webhook_tx,
                     shutting_down,
                     allow_private_urls,
                 )
@@ -277,6 +306,7 @@ pub fn serve(opts: ServeOptions) -> Result<()> {
         registry,
         expiry,
         queue: queue_tx,
+        webhook_tx,
         shutdown: shutdown_rx,
         api_key,
         allow_private_urls,
@@ -316,7 +346,11 @@ pub fn serve(opts: ServeOptions) -> Result<()> {
     for handle in worker_handles {
         let _ = handle.join();
     }
-    info!("All render workers stopped.");
+    info!("All render workers stopped; draining pending webhooks...");
+    for handle in webhook_handles {
+        let _ = handle.join();
+    }
+    info!("All workers stopped.");
 
     serve_result
 }
@@ -425,7 +459,7 @@ fn validate_server_spec(
             dest
         ));
     }
-    if !allow_private_urls && (dest.starts_with("http://") || dest.starts_with("https://")) {
+    if !allow_private_urls && is_http_url(dest) {
         validate_public_url(dest)?;
     }
 
@@ -462,7 +496,7 @@ fn validate_server_spec(
     let lib_root = pipeline::get_library_path();
     for (asset_id, asset) in &mut spec.assets {
         let path = asset.path();
-        if path.starts_with("http://") || path.starts_with("https://") {
+        if is_http_url(path) {
             if !allow_private_urls {
                 validate_public_url(path).map_err(|e| format!("Asset '{}': {}", asset_id, e))?;
             }
@@ -486,7 +520,7 @@ fn validate_server_spec(
 
 /// Validates an optional completion webhook URL.
 fn validate_webhook_url(url: &str, allow_private_urls: bool) -> std::result::Result<(), String> {
-    if !url.starts_with("http://") && !url.starts_with("https://") {
+    if !is_http_url(url) {
         return Err(format!(
             "Webhook URL '{}' must use http:// or https://",
             url
@@ -500,13 +534,29 @@ fn validate_webhook_url(url: &str, allow_private_urls: bool) -> std::result::Res
 
 // ─── Terminal transitions & webhooks ──────────────────────────────────────────
 
+fn webhook_worker_loop(rx: Arc<Mutex<mpsc::Receiver<WebhookTask>>>) {
+    loop {
+        let task = lock_unpoisoned(&rx).recv();
+        let Ok(WebhookTask {
+            url,
+            state,
+            block_private_urls,
+        }) = task
+        else {
+            break;
+        };
+        deliver_webhook(&url, &state, block_private_urls);
+    }
+}
+
 /// Atomically records a job's terminal state, schedules registry eviction, and
-/// dispatches an asynchronous completion webhook when configured. Guaranteed
+/// enqueues an asynchronous completion webhook when configured. Guaranteed
 /// to run at most once per job.
 fn finalize_job(
     finalized: &AtomicBool,
     tx: &watch::Sender<JobState>,
     expiry: &ExpiryQueue,
+    webhook_tx: &WebhookSender,
     webhook_url: Option<String>,
     allow_private_urls: bool,
     state: JobState,
@@ -518,15 +568,16 @@ fn finalize_job(
     let _ = tx.send(state.clone());
     lock_unpoisoned(expiry).push_back((Instant::now() + JOB_RETENTION, id));
     if let Some(url) = webhook_url {
-        spawn_webhook_delivery(url, state, !allow_private_urls);
+        let task = WebhookTask {
+            url,
+            state,
+            block_private_urls: !allow_private_urls,
+        };
+        if let Err(e) = webhook_tx.try_send(task) {
+            warn!("Dropping webhook delivery (queue full or closed): {}", e);
+        }
     }
     true
-}
-
-fn spawn_webhook_delivery(url: String, state: JobState, block_private_urls: bool) {
-    let _ = std::thread::Builder::new()
-        .name(format!("webhook-{}", &state.id[..state.id.len().min(8)]))
-        .spawn(move || deliver_webhook(&url, &state, block_private_urls));
 }
 
 fn deliver_webhook(url: &str, state: &JobState, block_private_urls: bool) {
@@ -545,7 +596,7 @@ fn deliver_webhook(url: &str, state: &JobState, block_private_urls: bool) {
         .timeout_write(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(10));
     if block_private_urls {
-        builder = builder.redirects(0);
+        builder = builder.redirects(0).resolver(SafePublicResolver);
     }
     let agent = builder.build();
 
@@ -608,6 +659,7 @@ fn worker_loop(
     queue_rx: Arc<Mutex<mpsc::Receiver<QueueItem>>>,
     render_opts: RenderOptions,
     expiry: ExpiryQueue,
+    webhook_tx: WebhookSender,
     shutting_down: Arc<AtomicBool>,
     allow_private_urls: bool,
 ) {
@@ -635,6 +687,7 @@ fn worker_loop(
                 &finalized,
                 &tx,
                 &expiry,
+                &webhook_tx,
                 webhook_url,
                 allow_private_urls,
                 JobState::cancelled(id),
@@ -649,6 +702,7 @@ fn worker_loop(
                 &finalized,
                 &tx,
                 &expiry,
+                &webhook_tx,
                 webhook_url,
                 allow_private_urls,
                 JobState::failed(id, "Server shut down before the job started".to_string()),
@@ -699,6 +753,7 @@ fn worker_loop(
             &finalized,
             &tx,
             &expiry,
+            &webhook_tx,
             webhook_url,
             allow_private_urls,
             final_state,
@@ -794,11 +849,6 @@ async fn submit_render(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         });
-    if let Some(ref url) = webhook_url {
-        if let Err(msg) = validate_webhook_url(url, state.allow_private_urls) {
-            return error_response(StatusCode::UNPROCESSABLE_ENTITY, msg);
-        }
-    }
 
     let content_type = headers
         .get(header::CONTENT_TYPE)
@@ -819,14 +869,35 @@ async fn submit_render(
         Err(e) => return error_response(StatusCode::BAD_REQUEST, e.to_string()),
     };
 
-    let mut spec = match pipeline::finalize_spec(spec_value) {
+    let spec = match pipeline::finalize_spec(spec_value) {
         Ok(s) => s,
         Err(e) => return error_response(StatusCode::BAD_REQUEST, e.to_string()),
     };
 
-    if let Err(msg) = validate_server_spec(&mut spec, state.allow_private_urls) {
-        return error_response(StatusCode::UNPROCESSABLE_ENTITY, msg);
-    }
+    // Run filesystem canonicalization and SSRF DNS lookups on the blocking pool
+    // so slow DNS servers cannot stall Tokio async worker threads.
+    let allow_private = state.allow_private_urls;
+    let webhook_check = webhook_url.clone();
+    let validated = tokio::task::spawn_blocking(move || {
+        if let Some(ref url) = webhook_check {
+            validate_webhook_url(url, allow_private)?;
+        }
+        let mut spec = spec;
+        validate_server_spec(&mut spec, allow_private)?;
+        Ok::<RenderSpec, String>(spec)
+    })
+    .await;
+
+    let spec = match validated {
+        Ok(Ok(s)) => s,
+        Ok(Err(msg)) => return error_response(StatusCode::UNPROCESSABLE_ENTITY, msg),
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Validation task failed: {}", e),
+            )
+        }
+    };
 
     let dest = spec.output.path().to_string();
     let id = uuid::Uuid::new_v4().to_string();
@@ -945,6 +1016,7 @@ async fn cancel_job(
             &entry.finalized,
             &entry.tx,
             &state.expiry,
+            &state.webhook_tx,
             entry.webhook_url.clone(),
             state.allow_private_urls,
             cancelled.clone(),
@@ -1068,6 +1140,9 @@ mod tests {
                 .unwrap();
 
             let (queue_tx, queue_rx) = mpsc::sync_channel::<QueueItem>(queue_capacity);
+            let (webhook_tx, webhook_rx) = mpsc::sync_channel::<WebhookTask>(16);
+            let webhook_rx = Arc::new(Mutex::new(webhook_rx));
+            std::thread::spawn(move || webhook_worker_loop(webhook_rx));
             let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
             let expiry: ExpiryQueue = Arc::new(Mutex::new(VecDeque::new()));
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1076,6 +1151,7 @@ mod tests {
                 registry,
                 expiry,
                 queue: queue_tx,
+                webhook_tx,
                 shutdown: shutdown_rx.clone(),
                 api_key: api_key.map(|s| Arc::new(s.to_string())),
                 allow_private_urls,
@@ -1257,6 +1333,11 @@ mod tests {
         assert!(matches!(err, ureq::Error::Status(404, _)));
 
         let err = ureq::get(&format!("{}/render/does-not-exist/events", srv.base_url))
+            .call()
+            .unwrap_err();
+        assert!(matches!(err, ureq::Error::Status(404, _)));
+
+        let err = ureq::delete(&format!("{}/render/does-not-exist", srv.base_url))
             .call()
             .unwrap_err();
         assert!(matches!(err, ureq::Error::Status(404, _)));
@@ -1557,5 +1638,111 @@ mod tests {
             item2.cancel.load(Ordering::SeqCst),
             "DELETE should set the cooperative cancel flag for running jobs"
         );
+    }
+
+    #[test]
+    fn test_worker_loop_honors_cancellation_and_webhook_retries() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Webhook server returns 503 on first attempt, 200 on second (must retry).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_retry = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let retry_srv = std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let resp = if attempt == 0 {
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"
+                        .as_slice()
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        .as_slice()
+                };
+                let _ = stream.write_all(resp);
+            }
+        });
+        deliver_webhook(
+            &format!("http://{}/hook", addr_retry),
+            &JobState::done("job-retry".into(), "s3://b/o.mp4".into()),
+            false,
+        );
+        retry_srv.join().unwrap();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "5xx webhook failure should retry and succeed on attempt 2"
+        );
+
+        // 2. Webhook server returns 400 -> must NOT retry.
+        let listener_4xx = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_4xx = listener_4xx.local_addr().unwrap();
+        let hits_4xx = Arc::new(AtomicUsize::new(0));
+        let hits_4xx_bg = Arc::clone(&hits_4xx);
+        let srv_4xx = std::thread::spawn(move || {
+            let (mut stream, _) = listener_4xx.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            hits_4xx_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad",
+            );
+        });
+        deliver_webhook(
+            &format!("http://{}/hook", addr_4xx),
+            &JobState::failed("job-400".into(), "boom".into()),
+            false,
+        );
+        srv_4xx.join().unwrap();
+        assert_eq!(hits_4xx.load(Ordering::SeqCst), 1, "4xx must not retry");
+
+        // 3. Real worker_loop thread skips a cancelled job and emits `cancelled`.
+        let (q_tx, q_rx) = mpsc::sync_channel::<QueueItem>(4);
+        let (wh_tx, _wh_rx) = mpsc::sync_channel::<WebhookTask>(4);
+        let expiry: ExpiryQueue = Arc::new(Mutex::new(VecDeque::new()));
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let worker = std::thread::spawn({
+            let expiry = Arc::clone(&expiry);
+            let shutting_down = Arc::clone(&shutting_down);
+            move || {
+                worker_loop(
+                    0,
+                    Arc::new(Mutex::new(q_rx)),
+                    RenderOptions::default(),
+                    expiry,
+                    wh_tx,
+                    shutting_down,
+                    true,
+                )
+            }
+        });
+
+        let spec = pipeline::finalize_spec(
+            serde_json::from_str(&minimal_remote_spec(
+                "s3://bucket/out.mp4",
+                serde_json::json!({}),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let (tx, rx) = watch::channel(JobState::queued("job-cancel".into()));
+        q_tx.send(QueueItem {
+            id: "job-cancel".into(),
+            spec,
+            tx,
+            cancel: Arc::new(AtomicBool::new(true)),
+            started: Arc::new(AtomicBool::new(false)),
+            finalized: Arc::new(AtomicBool::new(false)),
+            webhook_url: None,
+        })
+        .unwrap();
+        drop(q_tx);
+        worker.join().unwrap();
+        assert_eq!(rx.borrow().status, JobPhase::Cancelled);
     }
 }

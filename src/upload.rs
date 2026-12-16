@@ -10,13 +10,15 @@ const API_TIMEOUT: Duration = Duration::from_secs(30);
 const UPLOAD_WRITE_TIMEOUT: Duration = Duration::from_secs(300);
 const UPLOAD_READ_TIMEOUT: Duration = Duration::from_secs(120);
 
-fn upload_agent(allow_redirects: bool) -> ureq::Agent {
+fn upload_agent(block_private_urls: bool) -> ureq::Agent {
     let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(CONNECT_TIMEOUT)
         .timeout_write(UPLOAD_WRITE_TIMEOUT)
         .timeout_read(UPLOAD_READ_TIMEOUT);
-    if !allow_redirects {
-        builder = builder.redirects(0);
+    if block_private_urls {
+        builder = builder
+            .redirects(0)
+            .resolver(crate::download::SafePublicResolver);
     }
     builder.build()
 }
@@ -92,7 +94,7 @@ pub fn upload_signed_url_checked(
 
     // ureq 2.x returns Err(Error::Status(code, response)) for non-2xx responses,
     // so we must match on the error variant to extract the response body.
-    match upload_agent(!block_private_urls)
+    match upload_agent(block_private_urls)
         .put(url)
         .set("Content-Type", content_type)
         .send(file)
@@ -263,7 +265,7 @@ pub fn upload_mux(
     let file = File::open(local_path)
         .map_err(|e| RenderError::io(format!("Failed to open local file {}", local_path), e))?;
 
-    match upload_agent(true)
+    match upload_agent(false)
         .put(&put_url)
         .set("Content-Type", "video/mp4")
         .send(file)

@@ -505,7 +505,7 @@ fn execute_render_pass(
     let mut watch_paths = vec![spec_path.to_path_buf()];
     for asset in spec.assets.values() {
         let p = asset.path();
-        if !p.starts_with("http://") && !p.starts_with("https://") {
+        if !render::download::is_http_url(p) {
             watch_paths.push(pipeline::resolve_asset_path(p));
         }
     }

@@ -2,7 +2,7 @@ use crate::error::{RenderError, Result};
 use log::{info, warn};
 use std::fs::{self, File};
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -22,6 +22,65 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_SAFE_REDIRECTS: usize = 5;
+
+/// Returns `true` when `s` begins with an `http://` or `https://` scheme
+/// (ASCII case-insensitive).
+pub fn is_http_url(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://"))
+        || (bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
+}
+
+/// Custom `ureq::Resolver` that enforces [`is_blocked_ip`] on every address
+/// returned by DNS at connect time, eliminating DNS-rebinding TOCTOU windows
+/// between pre-flight validation and socket connect.
+pub struct SafePublicResolver;
+
+impl ureq::Resolver for SafePublicResolver {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
+        let host = if let Some(rest) = netloc.strip_prefix('[') {
+            rest.split(']').next().unwrap_or("")
+        } else {
+            netloc.rsplit_once(':').map(|(h, _)| h).unwrap_or(netloc)
+        };
+        if is_blocked_hostname(host) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("disallowed local/internal host '{}'", host),
+            ));
+        }
+
+        let addrs: Vec<SocketAddr> = netloc.to_socket_addrs()?.collect();
+        if addrs.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("host '{}' resolved to no addresses", host),
+            ));
+        }
+        for addr in &addrs {
+            if is_blocked_ip(addr.ip()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "host '{}' resolved to disallowed private/local IP ({})",
+                        host,
+                        addr.ip()
+                    ),
+                ));
+            }
+        }
+        Ok(addrs)
+    }
+}
+
+fn is_blocked_hostname(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+}
 
 /// Returns `true` for loopback, RFC1918 private, link-local / cloud metadata,
 /// CGNAT, ULA, multicast, unspecified, or reserved IP addresses that a server
@@ -67,15 +126,18 @@ fn is_blocked_ipv6(v6: Ipv6Addr) -> bool {
         || (seg0 & 0xffc0) == 0xfe80
 }
 
-/// Extracts `(scheme, host, port)` from an `http://` or `https://` URL.
-fn parse_http_url_host_port(url: &str) -> std::result::Result<(&str, &str, u16), String> {
-    let (scheme, rest, default_port) = if let Some(r) = url.strip_prefix("https://") {
-        ("https", r, 443u16)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        ("http", r, 80u16)
-    } else {
-        return Err(format!("URL '{}' must use http:// or https://", url));
-    };
+/// Extracts `(scheme, host, port)` from an `http://` or `https://` URL
+/// (ASCII case-insensitive scheme).
+fn parse_http_url_host_port(url: &str) -> std::result::Result<(&'static str, &str, u16), String> {
+    let bytes = url.as_bytes();
+    let (scheme, rest, default_port) =
+        if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+            ("https", &url[8..], 443u16)
+        } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+            ("http", &url[7..], 80u16)
+        } else {
+            return Err(format!("URL '{}' must use http:// or https://", url));
+        };
 
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() {
@@ -129,12 +191,7 @@ fn parse_http_url_host_port(url: &str) -> std::result::Result<(&str, &str, u16),
 /// any resolved IP is non-public.
 pub fn validate_public_url(url: &str) -> std::result::Result<(), String> {
     let (_scheme, host, port) = parse_http_url_host_port(url)?;
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if lower == "localhost"
-        || lower.ends_with(".localhost")
-        || lower.ends_with(".local")
-        || lower.ends_with(".internal")
-    {
+    if is_blocked_hostname(host) {
         return Err(format!(
             "URL '{}' targets a disallowed local/internal host '{}'",
             url, host
@@ -180,7 +237,7 @@ pub fn validate_public_url(url: &str) -> std::result::Result<(), String> {
 /// Resolves a redirect `Location` header relative to `base_url`.
 fn resolve_redirect_url(base_url: &str, location: &str) -> std::result::Result<String, String> {
     let loc = location.trim();
-    if loc.starts_with("http://") || loc.starts_with("https://") {
+    if is_http_url(loc) {
         return Ok(loc.to_string());
     }
     let (scheme, host, port) = parse_http_url_host_port(base_url)?;
@@ -268,30 +325,39 @@ fn sanitized_extension(url: &str) -> &str {
         .unwrap_or("bin")
 }
 
-fn download_agent(follow_redirects: bool) -> ureq::Agent {
+fn download_agent(block_private_urls: bool) -> ureq::Agent {
     let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(CONNECT_TIMEOUT)
         .timeout_read(READ_TIMEOUT)
         .timeout_write(WRITE_TIMEOUT);
-    if !follow_redirects {
-        builder = builder.redirects(0);
+    if block_private_urls {
+        builder = builder.redirects(0).resolver(SafePublicResolver);
     }
     builder.build()
 }
 
-/// Performs a GET request while enforcing [`validate_public_url`] on the
-/// initial URL and every redirect hop when `block_private_urls` is `true`.
+/// Performs a GET request while enforcing [`validate_public_url`] and
+/// [`SafePublicResolver`] on the initial URL and every redirect hop when
+/// `block_private_urls` is `true`.
 fn execute_get(url: &str, block_private_urls: bool) -> Result<ureq::Response> {
     if !block_private_urls {
-        return download_agent(true).get(url).call().map_err(|e| {
+        return download_agent(false).get(url).call().map_err(|e| {
             RenderError::Download(format!("HTTP request failed for URL {}: {}", url, e))
         });
     }
 
-    let agent = download_agent(false);
+    let agent = download_agent(true);
+    execute_get_with_redirects(&agent, url, validate_public_url)
+}
+
+fn execute_get_with_redirects(
+    agent: &ureq::Agent,
+    url: &str,
+    validate: impl Fn(&str) -> std::result::Result<(), String>,
+) -> Result<ureq::Response> {
     let mut current = url.to_string();
     for hop in 0..=MAX_SAFE_REDIRECTS {
-        validate_public_url(&current).map_err(RenderError::Download)?;
+        validate(&current).map_err(RenderError::Download)?;
         let resp = agent.get(&current).call().map_err(|e| {
             RenderError::Download(format!("HTTP request failed for URL {}: {}", current, e))
         })?;
@@ -328,11 +394,8 @@ pub fn fetch_remote_url(url: &str) -> Result<String> {
 }
 
 /// Like [`fetch_remote_url`], with optional SSRF blocking for private/local
-/// addresses (including redirect targets).
+/// addresses (including redirect targets and connect-time DNS resolution).
 pub fn fetch_remote_url_checked(url: &str, block_private_urls: bool) -> Result<String> {
-    if block_private_urls {
-        validate_public_url(url).map_err(RenderError::Download)?;
-    }
     let cache_dir = resolve_cache_dir();
     fetch_remote_url_with_config(
         url,
@@ -350,6 +413,9 @@ fn fetch_remote_url_with_config(
     max_cache_bytes: u64,
     block_private_urls: bool,
 ) -> Result<String> {
+    if block_private_urls {
+        validate_public_url(url).map_err(RenderError::Download)?;
+    }
     fs::create_dir_all(cache_dir)
         .map_err(|e| RenderError::io("Failed to create cache directory", e))?;
 
@@ -660,6 +726,7 @@ mod tests {
             "http://[fe80::1]/linklocal",
             "http://[fc00::1]/ula",
             "http://[::ffff:169.254.169.254]/mapped",
+            "HTTP://127.0.0.1/uppercase-scheme",
             "file:///etc/passwd",
         ] {
             assert!(
@@ -700,5 +767,70 @@ mod tests {
             err
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_safe_public_resolver_and_redirect_ssrf_guard() {
+        use ureq::Resolver;
+
+        // Connect-time resolver blocks loopback/metadata/local hostnames and allows public IPs.
+        assert!(SafePublicResolver.resolve("127.0.0.1:80").is_err());
+        assert!(SafePublicResolver.resolve("[::1]:443").is_err());
+        assert!(SafePublicResolver.resolve("169.254.169.254:80").is_err());
+        assert!(SafePublicResolver.resolve("localhost:8080").is_err());
+        let ok_addrs = SafePublicResolver.resolve("1.1.1.1:443").unwrap();
+        assert_eq!(ok_addrs.len(), 1);
+
+        // Redirect resolution helper covers absolute, scheme-relative, and path-relative URLs.
+        assert_eq!(
+            resolve_redirect_url("https://cdn.example.com/a/b", "/c/d.png").unwrap(),
+            "https://cdn.example.com/c/d.png"
+        );
+        assert_eq!(
+            resolve_redirect_url("https://cdn.example.com/a", "//other.example.com/x.png").unwrap(),
+            "https://other.example.com/x.png"
+        );
+        assert_eq!(
+            resolve_redirect_url("http://cdn.example.com:8080/a", "/b").unwrap(),
+            "http://cdn.example.com:8080/b"
+        );
+        assert!(resolve_redirect_url("https://cdn.example.com/a", "rel.png").is_err());
+
+        // Redirect hop targeting metadata IP must be blocked before following.
+        let redirect_resp =
+            b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec();
+        let (base, _, handle) = spawn_mock_http(redirect_resp, 1);
+        let start_url = format!("{}/redirect.png", base);
+        let agent = ureq::AgentBuilder::new().redirects(0).build();
+        let err = execute_get_with_redirects(&agent, &start_url, |u| {
+            // Allow only the local test fixture origin; enforce full SSRF check on every redirect hop.
+            if u == start_url {
+                Ok(())
+            } else {
+                validate_public_url(u)
+            }
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("disallowed private/local IP"),
+            "redirect to metadata IP should be blocked, got: {}",
+            err
+        );
+        handle.join().unwrap();
+
+        // Exceeding MAX_SAFE_REDIRECTS must error instead of looping forever.
+        let loop_resp =
+            b"HTTP/1.1 302 Found\r\nLocation: /again\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec();
+        let (loop_base, _, loop_handle) = spawn_mock_http(loop_resp, MAX_SAFE_REDIRECTS + 1);
+        let err = execute_get_with_redirects(&agent, &format!("{}/start", loop_base), |_| Ok(()))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Too many redirects"),
+            "expected redirect limit error, got: {}",
+            err
+        );
+        loop_handle.join().unwrap();
     }
 }
