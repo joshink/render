@@ -1,47 +1,42 @@
-use std::fs::File;
+use crate::error::{RenderError, Result};
 use s3::bucket::Bucket;
 use s3::creds::Credentials;
 use s3::region::Region;
+use std::fs::File;
 
-pub fn parse_s3_uri(uri: &str) -> Result<(String, String), String> {
-    if !uri.starts_with("s3://") {
-        return Err(format!("Invalid S3 URI: {}", uri));
-    }
-    let s3_part = &uri["s3://".len()..];
-    if let Some(pos) = s3_part.find('/') {
-        let bucket = s3_part[..pos].to_string();
-        let key = s3_part[pos + 1..].to_string();
+fn parse_bucket_uri(uri: &str, scheme: &str, label: &str) -> Result<(String, String)> {
+    let Some(rest) = uri.strip_prefix(scheme) else {
+        return Err(RenderError::Upload(format!("Invalid {label} URI: {uri}")));
+    };
+    if let Some(pos) = rest.find('/') {
+        let bucket = rest[..pos].to_string();
+        let key = rest[pos + 1..].to_string();
         if bucket.is_empty() || key.is_empty() {
-            return Err(format!("Invalid S3 URI structure: {}", uri));
+            return Err(RenderError::Upload(format!(
+                "Invalid {label} URI structure: {uri}"
+            )));
         }
         Ok((bucket, key))
     } else {
-        Err(format!("Invalid S3 URI structure (missing key path): {}", uri))
+        Err(RenderError::Upload(format!(
+            "Invalid {label} URI structure (missing key path): {uri}"
+        )))
     }
 }
 
-pub fn parse_gs_uri(uri: &str) -> Result<(String, String), String> {
-    if !uri.starts_with("gs://") {
-        return Err(format!("Invalid GCS URI: {}", uri));
-    }
-    let gs_part = &uri["gs://".len()..];
-    if let Some(pos) = gs_part.find('/') {
-        let bucket = gs_part[..pos].to_string();
-        let key = gs_part[pos + 1..].to_string();
-        if bucket.is_empty() || key.is_empty() {
-            return Err(format!("Invalid GCS URI structure: {}", uri));
-        }
-        Ok((bucket, key))
-    } else {
-        Err(format!("Invalid GCS URI structure (missing key path): {}", uri))
-    }
+pub fn parse_s3_uri(uri: &str) -> Result<(String, String)> {
+    parse_bucket_uri(uri, "s3://", "S3")
 }
 
-pub fn upload_signed_url(local_path: &str, url: &str) -> Result<(), String> {
+pub fn parse_gs_uri(uri: &str) -> Result<(String, String)> {
+    parse_bucket_uri(uri, "gs://", "GCS")
+}
+
+pub fn upload_signed_url(local_path: &str, url: &str) -> Result<()> {
     log::info!("Uploading to signed URL via PUT...");
     let file = File::open(local_path)
-        .map_err(|e| format!("Failed to open local file {}: {}", local_path, e))?;
-    
+        .map_err(|e| RenderError::io(format!("Failed to open local file {}", local_path), e))?;
+
     let content_type = if local_path.ends_with(".mp4") {
         "video/mp4"
     } else if local_path.ends_with(".png") {
@@ -64,9 +59,12 @@ pub fn upload_signed_url(local_path: &str, url: &str) -> Result<(), String> {
         }
         Err(ureq::Error::Status(code, response)) => {
             let body = error_body(response);
-            Err(format!("Upload failed with status code {}: {}", code, body))
+            Err(RenderError::Upload(format!(
+                "Upload failed with status code {}: {}",
+                code, body
+            )))
         }
-        Err(e) => Err(format!("HTTP transport error: {}", e)),
+        Err(e) => Err(RenderError::Upload(format!("HTTP transport error: {}", e))),
     }
 }
 
@@ -115,20 +113,30 @@ pub fn upload_mux(
     local_path: &str,
     token_id: Option<String>,
     token_secret: Option<String>,
-) -> Result<String, String> {
+) -> Result<String> {
     if !local_path.ends_with(".mp4") {
-        return Err(format!(
+        return Err(RenderError::Upload(format!(
             "Mux only ingests video; got '{}'. Use an .mp4 output (mux:// implies video).",
             local_path
-        ));
+        )));
     }
 
     let resolved_id = token_id
         .or_else(|| std::env::var("MUX_TOKEN_ID").ok())
-        .ok_or_else(|| "Mux token ID not found in spec output credentials, CLI flags, or MUX_TOKEN_ID.".to_string())?;
+        .ok_or_else(|| {
+            RenderError::Upload(
+                "Mux token ID not found in spec output credentials, CLI flags, or MUX_TOKEN_ID."
+                    .to_string(),
+            )
+        })?;
     let resolved_secret = token_secret
         .or_else(|| std::env::var("MUX_TOKEN_SECRET").ok())
-        .ok_or_else(|| "Mux token secret not found in spec output credentials, CLI flags, or MUX_TOKEN_SECRET.".to_string())?;
+        .ok_or_else(|| {
+            RenderError::Upload(
+                "Mux token secret not found in spec output credentials, CLI flags, or MUX_TOKEN_SECRET."
+                    .to_string(),
+            )
+        })?;
 
     let auth = format!(
         "Basic {}",
@@ -152,31 +160,43 @@ pub fn upload_mux(
         Ok(resp) => resp,
         Err(ureq::Error::Status(code, response)) => {
             let body = error_body(response);
-            return Err(format!("Mux create-upload failed with status code {}: {}", code, body));
+            return Err(RenderError::Upload(format!(
+                "Mux create-upload failed with status code {}: {}",
+                code, body
+            )));
         }
-        Err(e) => return Err(format!("HTTP transport error creating Mux upload: {}", e)),
+        Err(e) => {
+            return Err(RenderError::Upload(format!(
+                "HTTP transport error creating Mux upload: {}",
+                e
+            )))
+        }
     };
 
     let resp_body = create_resp
         .into_string()
-        .map_err(|e| format!("Failed to read Mux create-upload response: {}", e))?;
+        .map_err(|e| RenderError::Upload(format!("Failed to read Mux create-upload response: {}", e)))?;
     let json: serde_json::Value = serde_json::from_str(&resp_body)
-        .map_err(|e| format!("Failed to parse Mux create-upload response: {}", e))?;
+        .map_err(|e| RenderError::Upload(format!("Failed to parse Mux create-upload response: {}", e)))?;
 
     let put_url = json["data"]["url"]
         .as_str()
-        .ok_or_else(|| format!("Mux create-upload response missing data.url: {}", json))?
+        .ok_or_else(|| {
+            RenderError::Upload(format!("Mux create-upload response missing data.url: {}", json))
+        })?
         .to_string();
     let upload_id = json["data"]["id"]
         .as_str()
-        .ok_or_else(|| format!("Mux create-upload response missing data.id: {}", json))?
+        .ok_or_else(|| {
+            RenderError::Upload(format!("Mux create-upload response missing data.id: {}", json))
+        })?
         .to_string();
 
     // 2. Stream the rendered file to the signed PUT URL. ureq sends the File
     // handle directly so large videos never sit fully in memory.
     log::info!("Uploading video to Mux (upload id: {})...", upload_id);
     let file = File::open(local_path)
-        .map_err(|e| format!("Failed to open local file {}: {}", local_path, e))?;
+        .map_err(|e| RenderError::io(format!("Failed to open local file {}", local_path), e))?;
 
     match ureq::put(&put_url).set("Content-Type", "video/mp4").send(file) {
         Ok(response) => {
@@ -184,9 +204,17 @@ pub fn upload_mux(
         }
         Err(ureq::Error::Status(code, response)) => {
             let body = error_body(response);
-            return Err(format!("Mux upload PUT failed with status code {}: {}", code, body));
+            return Err(RenderError::Upload(format!(
+                "Mux upload PUT failed with status code {}: {}",
+                code, body
+            )));
         }
-        Err(e) => return Err(format!("HTTP transport error uploading to Mux: {}", e)),
+        Err(e) => {
+            return Err(RenderError::Upload(format!(
+                "HTTP transport error uploading to Mux: {}",
+                e
+            )))
+        }
     }
 
     // 3. Mux creates the asset asynchronously after ingest, so the upload's
@@ -256,57 +284,95 @@ fn fetch_mux_asset_id(auth: &str, upload_id: &str) -> Option<String> {
     None
 }
 
+fn stream_put_to_bucket(
+    label: &str,
+    bucket_name: &str,
+    key: &str,
+    region: Region,
+    access_key: &str,
+    secret_key: &str,
+    local_path: &str,
+) -> Result<()> {
+    let credentials = Credentials::new(Some(access_key), Some(secret_key), None, None, None)
+        .map_err(|e| RenderError::Upload(format!("Failed to create {label} credentials: {e}")))?;
+
+    // NOTE: rust-s3 defaults to virtual-hosted-style URLs (bucket.endpoint).
+    // If the bucket name contains dots (e.g. "my.bucket.name"), TLS cert
+    // validation will fail. Use `.with_path_style()` on the Bucket if needed.
+    let bucket = Bucket::new(bucket_name, region, credentials).map_err(|e| {
+        RenderError::Upload(format!("Failed to initialize {label} bucket '{bucket_name}': {e}"))
+    })?;
+
+    log::info!(
+        "Uploading to {label} (bucket: {}, key: {}) via rust-s3...",
+        bucket_name,
+        key
+    );
+
+    // Stream from the file handle so large video outputs (50-200+ MB) never
+    // sit in memory in full.
+    let mut file = File::open(local_path)
+        .map_err(|e| RenderError::io(format!("Failed to open local file {}", local_path), e))?;
+
+    let status_code = bucket
+        .put_object_stream(&mut file, key)
+        .map_err(|e| RenderError::Upload(format!("{label} PUT failed: {e}")))?;
+
+    if !(200..300).contains(&status_code) {
+        return Err(RenderError::Upload(format!(
+            "{label} PUT failed with status code {status_code}"
+        )));
+    }
+
+    log::info!("Upload successful.");
+    Ok(())
+}
+
 pub fn upload_s3(
     local_path: &str,
     dest: &str,
     access_key: Option<String>,
     secret_key: Option<String>,
     region_str: Option<String>,
-) -> Result<(), String> {
+) -> Result<()> {
     let (bucket_name, key) = parse_s3_uri(dest)?;
-    
-    // Resolve credentials
-    let resolved_key = access_key.or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok())
-        .ok_or_else(|| "AWS access key ID not found in spec output, CLI flags, or environment variables.".to_string())?;
-    
-    let resolved_secret = secret_key.or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok())
-        .ok_or_else(|| "AWS secret access key not found in spec output, CLI flags, or environment variables.".to_string())?;
-        
+
+    let resolved_key = access_key
+        .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok())
+        .ok_or_else(|| {
+            RenderError::Upload(
+                "AWS access key ID not found in spec output, CLI flags, or environment variables."
+                    .to_string(),
+            )
+        })?;
+
+    let resolved_secret = secret_key
+        .or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok())
+        .ok_or_else(|| {
+            RenderError::Upload(
+                "AWS secret access key not found in spec output, CLI flags, or environment variables."
+                    .to_string(),
+            )
+        })?;
+
     let resolved_region = region_str
         .or_else(|| std::env::var("AWS_REGION").ok())
         .or_else(|| std::env::var("AWS_DEFAULT_REGION").ok())
         .unwrap_or_else(|| "us-east-1".to_string());
 
-    let region = resolved_region.parse::<Region>()
-        .map_err(|e| format!("Failed to parse S3 region '{}': {}", resolved_region, e))?;
+    let region = resolved_region.parse::<Region>().map_err(|e| {
+        RenderError::Upload(format!("Failed to parse S3 region '{}': {}", resolved_region, e))
+    })?;
 
-    let credentials = Credentials::new(
-        Some(&resolved_key),
-        Some(&resolved_secret),
-        None,
-        None,
-        None,
-    ).map_err(|e| format!("Failed to create credentials: {}", e))?;
-
-    let bucket = Bucket::new(&bucket_name, region, credentials)
-        .map_err(|e| format!("Failed to initialize bucket '{}': {}", bucket_name, e))?;
-
-    log::info!("Uploading to S3 (bucket: {}, key: {}) via rust-s3...", bucket_name, key);
-
-    // Stream from the file handle so large video outputs (50-200+ MB) never
-    // sit in memory in full.
-    let mut file = File::open(local_path)
-        .map_err(|e| format!("Failed to open local file {}: {}", local_path, e))?;
-
-    let status_code = bucket.put_object_stream(&mut file, &key)
-        .map_err(|e| format!("S3 PUT failed: {}", e))?;
-
-    if status_code < 200 || status_code >= 300 {
-        return Err(format!("S3 PUT failed with status code {}", status_code));
-    }
-
-    log::info!("Upload successful.");
-    Ok(())
+    stream_put_to_bucket(
+        "S3",
+        &bucket_name,
+        &key,
+        region,
+        &resolved_key,
+        &resolved_secret,
+        local_path,
+    )
 }
 
 pub fn upload_gcs(
@@ -315,9 +381,9 @@ pub fn upload_gcs(
     access_key: Option<String>,
     secret_key: Option<String>,
     region_str: Option<String>,
-) -> Result<(), String> {
+) -> Result<()> {
     let (bucket_name, key) = parse_gs_uri(dest)?;
-    
+
     // GCS supports S3-compatible HMAC keys for interoperability.
     // We fall back to AWS_ACCESS_KEY_ID as the last resort because users
     // who configure GCS S3-interop often reuse the same env var names.
@@ -325,14 +391,24 @@ pub fn upload_gcs(
         .or_else(|| std::env::var("GCS_ACCESS_KEY_ID").ok())
         .or_else(|| std::env::var("GCP_ACCESS_KEY_ID").ok())
         .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok())
-        .ok_or_else(|| "GCS access key ID not found in spec output, CLI flags, or environment variables.".to_string())?;
-    
+        .ok_or_else(|| {
+            RenderError::Upload(
+                "GCS access key ID not found in spec output, CLI flags, or environment variables."
+                    .to_string(),
+            )
+        })?;
+
     let resolved_secret = secret_key
         .or_else(|| std::env::var("GCS_SECRET_ACCESS_KEY").ok())
         .or_else(|| std::env::var("GCP_SECRET_ACCESS_KEY").ok())
         .or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok()) // GCS S3-interop fallback
-        .ok_or_else(|| "GCS secret access key not found in spec output, CLI flags, or environment variables.".to_string())?;
-        
+        .ok_or_else(|| {
+            RenderError::Upload(
+                "GCS secret access key not found in spec output, CLI flags, or environment variables."
+                    .to_string(),
+            )
+        })?;
+
     let resolved_region = region_str.unwrap_or_else(|| "auto".to_string());
 
     let region = Region::Custom {
@@ -340,36 +416,15 @@ pub fn upload_gcs(
         endpoint: "https://storage.googleapis.com".to_string(),
     };
 
-    let credentials = Credentials::new(
-        Some(&resolved_key),
-        Some(&resolved_secret),
-        None,
-        None,
-        None,
-    ).map_err(|e| format!("Failed to create GCS credentials: {}", e))?;
-
-    // NOTE: rust-s3 defaults to virtual-hosted-style URLs (bucket.endpoint).
-    // If the bucket name contains dots (e.g. "my.bucket.name"), TLS cert
-    // validation will fail. Use `.with_path_style()` on the Bucket if needed.
-    let bucket = Bucket::new(&bucket_name, region, credentials)
-        .map_err(|e| format!("Failed to initialize GCS bucket '{}': {}", bucket_name, e))?;
-
-    log::info!("Uploading to GCS (bucket: {}, key: {}) via rust-s3...", bucket_name, key);
-
-    // Stream from the file handle so large video outputs (50-200+ MB) never
-    // sit in memory in full.
-    let mut file = File::open(local_path)
-        .map_err(|e| format!("Failed to open local file {}: {}", local_path, e))?;
-
-    let status_code = bucket.put_object_stream(&mut file, &key)
-        .map_err(|e| format!("GCS PUT failed: {}", e))?;
-
-    if status_code < 200 || status_code >= 300 {
-        return Err(format!("GCS PUT failed with status code {}", status_code));
-    }
-
-    log::info!("Upload successful.");
-    Ok(())
+    stream_put_to_bucket(
+        "GCS",
+        &bucket_name,
+        &key,
+        region,
+        &resolved_key,
+        &resolved_secret,
+        local_path,
+    )
 }
 
 #[cfg(test)]
@@ -414,6 +469,6 @@ mod tests {
     fn test_mux_rejects_non_video() {
         let res = upload_mux("output.png", Some("id".into()), Some("secret".into()));
         assert!(res.is_err());
-        assert!(res.unwrap_err().contains("Mux only ingests video"));
+        assert!(res.unwrap_err().to_string().contains("Mux only ingests video"));
     }
 }

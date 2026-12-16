@@ -1,6 +1,7 @@
+use crate::error::{RenderError, Result};
+use log::{info, warn};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use log::{info, warn};
 
 /// Upper bound on the total size of the `target/cache` directory, enforced
 /// after each download by evicting least-recently-used entries. Presigned
@@ -19,10 +20,10 @@ fn cache_max_bytes() -> u64 {
 
 /// Fetches a remote URL using ureq and caches it locally under target/cache.
 /// Returns the path to the local cached file.
-pub fn fetch_remote_url(url: &str) -> Result<String, String> {
+pub fn fetch_remote_url(url: &str) -> Result<String> {
     let cache_dir = Path::new("target/cache");
     fs::create_dir_all(cache_dir)
-        .map_err(|e| format!("Failed to create cache directory: {}", e))?;
+        .map_err(|e| RenderError::io("Failed to create cache directory", e))?;
 
     let hash = {
         use std::collections::hash_map::DefaultHasher;
@@ -55,7 +56,7 @@ pub fn fetch_remote_url(url: &str) -> Result<String, String> {
 
     let response = ureq::get(url)
         .call()
-        .map_err(|e| format!("HTTP request failed for URL {}: {}", url, e))?;
+        .map_err(|e| RenderError::Download(format!("HTTP request failed for URL {}: {}", url, e)))?;
 
     // Download to a unique temp file and rename into place: concurrent
     // fetches of the same URL must never observe (or serve) a half-written
@@ -64,10 +65,10 @@ pub fn fetch_remote_url(url: &str) -> Result<String, String> {
     let temp_path = cache_dir.join(format!(".{}-{}.part", hash, uuid::Uuid::new_v4()));
     let mut reader = response.into_reader();
     let write_result = File::create(&temp_path)
-        .map_err(|e| format!("Failed to create cache file {:?}: {}", temp_path, e))
+        .map_err(|e| RenderError::io(format!("Failed to create cache file {:?}", temp_path), e))
         .and_then(|mut file| {
             std::io::copy(&mut reader, &mut file)
-                .map_err(|e| format!("Failed to write data to cache file: {}", e))
+                .map_err(|e| RenderError::io("Failed to write data to cache file", e))
         });
     if let Err(e) = write_result {
         let _ = fs::remove_file(&temp_path);
@@ -75,7 +76,7 @@ pub fn fetch_remote_url(url: &str) -> Result<String, String> {
     }
     if let Err(e) = fs::rename(&temp_path, &cache_path) {
         let _ = fs::remove_file(&temp_path);
-        return Err(format!("Failed to move cache file into place: {}", e));
+        return Err(RenderError::io("Failed to move cache file into place", e));
     }
 
     evict_cache_overflow(cache_dir, cache_max_bytes());

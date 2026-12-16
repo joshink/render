@@ -25,11 +25,16 @@
 
 use std::collections::HashMap;
 
+use crate::error::RenderError;
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use serde_json::{Map, Value};
 
 /// Parse a KDL spec document into the engine's spec JSON value.
-pub fn kdl_to_spec_json(src: &str) -> Result<Value, String> {
+pub fn kdl_to_spec_json(src: &str) -> crate::error::Result<Value> {
+    kdl_to_spec_json_inner(src).map_err(RenderError::SpecParse)
+}
+
+fn kdl_to_spec_json_inner(src: &str) -> Result<Value, String> {
     let doc = KdlDocument::parse(src).map_err(|e| format!("KDL parse error:\n{e}"))?;
 
     // First pass: collect reusable `def` blocks so they can be referenced from
@@ -1017,7 +1022,7 @@ mod tests {
         assert_eq!(v["output"]["encode"]["preset"], "slow");
         assert_eq!(v["output"]["encode"]["max_bitrate"], "12M");
         let spec = assert_valid(src);
-        assert!(spec.validate_references().is_ok());
+        assert!(spec.validate().is_ok());
     }
 
     #[test]
@@ -1195,7 +1200,7 @@ mod tests {
                 }
             }
         "##;
-        let err = kdl_to_spec_json(src).unwrap_err();
+        let err = kdl_to_spec_json(src).unwrap_err().to_string();
         assert!(err.contains("cyclic `def`/`use`"), "got: {err}");
     }
 

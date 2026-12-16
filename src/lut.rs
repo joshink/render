@@ -12,6 +12,7 @@
 //! recovers `size` from the texture's height (`textureDimensions(..).y`). For a
 //! grid entry `(r, g, b)` the atlas pixel is `(b*size + r, g)`.
 
+use crate::error::{RenderError, Result};
 use std::path::Path;
 
 /// Maximum 3D LUT cube side length supported by the horizontal strip atlas
@@ -43,7 +44,7 @@ impl Lut3d {
 /// Returns an error on unreadable or malformed input — asset-load failures
 /// are fatal to the render, and the caller decides whether that fails one
 /// job or the whole process.
-pub fn load_lut_atlas(path: &Path) -> Result<image::RgbaImage, String> {
+pub fn load_lut_atlas(path: &Path) -> Result<image::RgbaImage> {
     let is_cube = path
         .extension()
         .and_then(|e| e.to_str())
@@ -52,20 +53,22 @@ pub fn load_lut_atlas(path: &Path) -> Result<image::RgbaImage, String> {
 
     let lut = if is_cube {
         let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read LUT file {:?}: {}", path, e))?;
-        parse_cube(&text).map_err(|e| format!("Failed to parse .cube LUT {:?}: {}", path, e))?
+            .map_err(|e| RenderError::io(format!("Failed to read LUT file {:?}", path), e))?;
+        parse_cube(&text)
+            .map_err(|e| RenderError::Asset(format!("Failed to parse .cube LUT {:?}: {}", path, e)))?
     } else {
         let img = image::open(path)
-            .map_err(|e| format!("Failed to open HALD LUT {:?}: {}", path, e))?
+            .map_err(|e| RenderError::Asset(format!("Failed to open HALD LUT {:?}: {}", path, e)))?
             .to_rgba8();
-        parse_hald(&img).map_err(|e| format!("Failed to parse HALD LUT {:?}: {}", path, e))?
+        parse_hald(&img)
+            .map_err(|e| RenderError::Asset(format!("Failed to parse HALD LUT {:?}: {}", path, e)))?
     };
 
     Ok(build_atlas(&lut))
 }
 
 /// Parses an Adobe `.cube` file (1D or 3D). Domain is assumed to be `[0, 1]`.
-fn parse_cube(text: &str) -> Result<Lut3d, String> {
+fn parse_cube(text: &str) -> std::result::Result<Lut3d, String> {
     let mut size_3d: Option<usize> = None;
     let mut size_1d: Option<usize> = None;
     let mut rows: Vec<[f32; 3]> = Vec::new();
@@ -186,7 +189,7 @@ fn parse_cube(text: &str) -> Result<Lut3d, String> {
 
 /// Parses a HALD CLUT image. The image is square with `size³` pixels in
 /// red-fastest order, so `size = cbrt(width * height)`.
-fn parse_hald(img: &image::RgbaImage) -> Result<Lut3d, String> {
+fn parse_hald(img: &image::RgbaImage) -> std::result::Result<Lut3d, String> {
     let total = (img.width() as usize) * (img.height() as usize);
     let size = (total as f64).cbrt().round() as usize;
     if size < 2 || size > MAX_LUT_3D_SIZE || size.checked_mul(size).and_then(|s| s.checked_mul(size)) != Some(total) {
@@ -231,7 +234,7 @@ fn to_u8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-fn parse_usize(tok: Option<&str>, name: &str, line_no: usize) -> Result<usize, String> {
+fn parse_usize(tok: Option<&str>, name: &str, line_no: usize) -> std::result::Result<usize, String> {
     tok.ok_or_else(|| format!("line {}: {} missing value", line_no, name))?
         .parse()
         .map_err(|_| format!("line {}: {} has invalid value", line_no, name))

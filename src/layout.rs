@@ -1,5 +1,8 @@
+use crate::config::LayoutNode;
+use crate::eval::{
+    evaluate_float, evaluate_padding, evaluate_scale_vec2, evaluate_vec4, EvalContext,
+};
 use std::collections::HashMap;
-use crate::config::{LayoutNode, evaluate_float, evaluate_vec4, evaluate_padding, evaluate_scale_vec2};
 
 // ---------------------------------------------------------------------------
 // Layout data types
@@ -146,44 +149,23 @@ pub fn to_swash_tag(s: &str) -> swash::Tag {
 // ---------------------------------------------------------------------------
 
 /// Recursively resolves child layout nodes for a given timestamp.
-fn resolve_children(
-    node: &LayoutNode,
-    clip_time: f32,
-    duration: f32,
-    comp_width: u32,
-    comp_height: u32,
-) -> Vec<ResolvedNode> {
+fn resolve_children(node: &LayoutNode, ctx: EvalContext) -> Vec<ResolvedNode> {
     node.children
         .as_ref()
         .map(|list| {
             list.iter()
-                .map(|child| resolve_layout_node(child, clip_time, duration, comp_width, comp_height))
+                .map(|child| resolve_layout_node(child, ctx))
                 .collect()
         })
         .unwrap_or_default()
 }
 
 /// Recursively resolves raw layout nodes to resolved layout nodes for a given timestamp.
-pub fn resolve_layout_node(
-    node: &LayoutNode,
-    clip_time: f32,
-    duration: f32,
-    comp_width: u32,
-    comp_height: u32,
-) -> ResolvedNode {
+pub fn resolve_layout_node(node: &LayoutNode, ctx: EvalContext) -> ResolvedNode {
     let padding = node
         .padding
         .as_ref()
-        .map(|v| {
-            evaluate_padding(
-                v,
-                clip_time,
-                duration,
-                comp_width,
-                comp_height,
-                [0.0, 0.0, 0.0, 0.0],
-            )
-        })
+        .map(|v| evaluate_padding(v, ctx, [0.0, 0.0, 0.0, 0.0]))
         .unwrap_or([0.0, 0.0, 0.0, 0.0]);
 
     let node_type_lower = node.r#type.to_ascii_lowercase();
@@ -192,14 +174,14 @@ pub fn resolve_layout_node(
             let spacing = node
                 .spacing
                 .as_ref()
-                .map(|v| evaluate_float(v, clip_time, duration, comp_width, comp_height, 0.0))
+                .map(|v| evaluate_float(v, ctx, 0.0))
                 .unwrap_or(0.0);
             let alignment = node
                 .alignment
                 .as_deref()
                 .map(|s| Alignment::from_str_or(s, Alignment::Center))
                 .unwrap_or(Alignment::Center);
-            let children = resolve_children(node, clip_time, duration, comp_width, comp_height);
+            let children = resolve_children(node, ctx);
             ResolvedNodeType::VStack {
                 spacing,
                 alignment,
@@ -210,14 +192,14 @@ pub fn resolve_layout_node(
             let spacing = node
                 .spacing
                 .as_ref()
-                .map(|v| evaluate_float(v, clip_time, duration, comp_width, comp_height, 0.0))
+                .map(|v| evaluate_float(v, ctx, 0.0))
                 .unwrap_or(0.0);
             let alignment = node
                 .alignment
                 .as_deref()
                 .map(|s| Alignment::from_str_or(s, Alignment::Center))
                 .unwrap_or(Alignment::Center);
-            let children = resolve_children(node, clip_time, duration, comp_width, comp_height);
+            let children = resolve_children(node, ctx);
             ResolvedNodeType::HStack {
                 spacing,
                 alignment,
@@ -230,17 +212,14 @@ pub fn resolve_layout_node(
                 .as_deref()
                 .map(|s| Alignment::from_str_or(s, Alignment::Center))
                 .unwrap_or(Alignment::Center);
-            let children = resolve_children(node, clip_time, duration, comp_width, comp_height);
+            let children = resolve_children(node, ctx);
             ResolvedNodeType::ZStack {
                 alignment,
                 children,
             }
         }
         "spacer" => {
-            let size = node
-                .size
-                .as_ref()
-                .map(|v| evaluate_float(v, clip_time, duration, comp_width, comp_height, 0.0));
+            let size = node.size.as_ref().map(|v| evaluate_float(v, ctx, 0.0));
             ResolvedNodeType::Spacer { size }
         }
         "text" => {
@@ -253,28 +232,18 @@ pub fn resolve_layout_node(
             let font_size = node
                 .font_size
                 .as_ref()
-                .map(|v| evaluate_float(v, clip_time, duration, comp_width, comp_height, 16.0))
+                .map(|v| evaluate_float(v, ctx, 16.0))
                 .unwrap_or(16.0);
             let color = node
                 .color
                 .as_ref()
-                .map(|v| {
-                    evaluate_vec4(
-                        v,
-                        clip_time,
-                        duration,
-                        comp_width,
-                        comp_height,
-                        [1.0, 1.0, 1.0, 1.0],
-                    )
-                })
+                .map(|v| evaluate_vec4(v, ctx, [1.0, 1.0, 1.0, 1.0]))
                 .unwrap_or([1.0, 1.0, 1.0, 1.0]);
 
             let mut resolved_axes = HashMap::new();
             if let Some(ref axes_map) = node.axes {
                 for (k, v) in axes_map {
-                    let axis_val =
-                        evaluate_float(v, clip_time, duration, comp_width, comp_height, 0.0);
+                    let axis_val = evaluate_float(v, ctx, 0.0);
                     resolved_axes.insert(k.clone(), axis_val);
                 }
             }
@@ -290,14 +259,21 @@ pub fn resolve_layout_node(
                 color,
                 axes: resolved_axes,
                 alignment,
-                lines: if text_str.is_empty() { Vec::new() } else { vec![text_str] },
+                lines: if text_str.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![text_str]
+                },
                 ascent: 0.0,
                 line_height: 0.0,
                 normalized_coords: Vec::new(),
             }
         }
         other => {
-            log::error!("Unknown LayoutNode type: '{}', treating as zero-size spacer", other);
+            log::error!(
+                "Unknown LayoutNode type: '{}', treating as zero-size spacer",
+                other
+            );
             ResolvedNodeType::Spacer { size: Some(0.0) }
         }
     };
@@ -578,8 +554,7 @@ impl ResolvedNode {
         &self,
         dest: &mut image::RgbaImage,
         font_assets: &HashMap<String, Vec<u8>>,
-        clip_time: f32,
-        clip_duration: f32,
+        ctx: EvalContext,
         entrance: Option<&crate::config::TextTransition>,
         exit: Option<&crate::config::TextTransition>,
     ) {
@@ -591,8 +566,7 @@ impl ResolvedNode {
 
         let mut state = RasterizeState {
             font_assets,
-            clip_time,
-            clip_duration,
+            ctx,
             entrance,
             exit,
             char_index: 0,
@@ -747,7 +721,11 @@ impl ResolvedNode {
                         if let Some(ent) = state.entrance {
                             let st = ent.start_transform.as_ref();
                             let off = st.and_then(|t| t.position_offset).unwrap_or([0.0, 0.0]);
-                            let sc = evaluate_scale_vec2(&st.and_then(|t| t.scale.clone()), [1.0, 1.0]);
+                            let sc = evaluate_scale_vec2(
+                                st.and_then(|t| t.scale.as_ref()),
+                                state.ctx,
+                                [1.0, 1.0],
+                            );
                             let r = st.and_then(|t| t.rotation).unwrap_or(0.0);
                             let op = st.and_then(|t| t.opacity).unwrap_or(0.0);
 
@@ -763,7 +741,11 @@ impl ResolvedNode {
                         if let Some(ex) = state.exit {
                             let st = ex.start_transform.as_ref();
                             let off = st.and_then(|t| t.position_offset).unwrap_or([0.0, 0.0]);
-                            let sc = evaluate_scale_vec2(&st.and_then(|t| t.scale.clone()), [1.0, 1.0]);
+                            let sc = evaluate_scale_vec2(
+                                st.and_then(|t| t.scale.as_ref()),
+                                state.ctx,
+                                [1.0, 1.0],
+                            );
                             let r = st.and_then(|t| t.rotation).unwrap_or(0.0);
                             let op = st.and_then(|t| t.opacity).unwrap_or(0.0);
 
@@ -784,14 +766,16 @@ impl ResolvedNode {
 
                         rasterize_glyph(
                             gid,
-                            pen_x,
-                            line_y,
-                            alpha,
-                            dx,
-                            dy,
-                            sx,
-                            sy,
-                            rot,
+                            GlyphTransform {
+                                pen_x,
+                                line_y,
+                                alpha,
+                                dx,
+                                dy,
+                                sx,
+                                sy,
+                                rot,
+                            },
                             color,
                             &mut scaler,
                             dest,
@@ -809,8 +793,8 @@ fn is_flexible_spacer(node: &ResolvedNode) -> bool {
     matches!(&node.r#type, ResolvedNodeType::Spacer { size: None })
 }
 
-fn rasterize_glyph(
-    gid: u16,
+#[derive(Clone, Copy, Debug)]
+struct GlyphTransform {
     pen_x: f32,
     line_y: f32,
     alpha: f32,
@@ -819,10 +803,25 @@ fn rasterize_glyph(
     sx: f32,
     sy: f32,
     rot: f32,
+}
+
+fn rasterize_glyph(
+    gid: u16,
+    xform: GlyphTransform,
     color: &[f32; 4],
     scaler: &mut swash::scale::Scaler,
     dest: &mut image::RgbaImage,
 ) {
+    let GlyphTransform {
+        pen_x,
+        line_y,
+        alpha,
+        dx,
+        dy,
+        sx,
+        sy,
+        rot,
+    } = xform;
     let render_img = swash::scale::Render::new(&[
         swash::scale::Source::ColorOutline(0),
         swash::scale::Source::Outline,
@@ -1164,8 +1163,7 @@ impl ResolvedNode {
 
 struct RasterizeState<'a> {
     font_assets: &'a HashMap<String, Vec<u8>>,
-    clip_time: f32,
-    clip_duration: f32,
+    ctx: EvalContext,
     entrance: Option<&'a crate::config::TextTransition>,
     exit: Option<&'a crate::config::TextTransition>,
     char_index: usize,
@@ -1174,15 +1172,6 @@ struct RasterizeState<'a> {
     total_chars: usize,
     total_words: usize,
     total_lines: usize,
-}
-
-fn apply_easing(t: f32, easing: &str) -> f32 {
-    match easing.to_ascii_lowercase().as_str() {
-        "ease_in" | "ease-in" => t * t,
-        "ease_out" | "ease-out" => t * (2.0 - t),
-        "ease_in_out" | "ease-in-out" => t * t * (3.0 - 2.0 * t),
-        _ => t, // "linear" or unknown
-    }
 }
 
 /// Returns `(entrance_progress, exit_progress)` for a single glyph:
@@ -1198,25 +1187,23 @@ fn get_character_progress(
     let mut p_exit = 0.0;
 
     if let Some(ent) = state.entrance {
-        // _total is unused here because entrance transitions sequence characters forwards purely from
-        // their index offset. Exit transitions, however, need the total count to stagger elements in reverse.
-        let (idx, _total) = match ent.granularity.to_ascii_lowercase().as_str() {
-            "letter" | "character" => (char_index, state.total_chars),
-            "word" => (word_index, state.total_words),
-            "line" => (line_index, state.total_lines),
-            _ => (char_index, state.total_chars),
+        let idx = match ent.granularity.to_ascii_lowercase().as_str() {
+            "letter" | "character" => char_index,
+            "word" => word_index,
+            "line" => line_index,
+            _ => char_index,
         };
-        let delay_offset = idx as f32 * ent.delay;
-        let start_time = delay_offset;
-        let end_time = start_time + ent.duration.max(0.001);
-        let p_raw = if state.clip_time <= start_time {
+        let start_time = idx as f32 * ent.delay;
+        let dur = ent.duration.max(0.001);
+        let end_time = start_time + dur;
+        let p_raw = if state.ctx.clip_time <= start_time {
             0.0
-        } else if state.clip_time >= end_time {
+        } else if state.ctx.clip_time >= end_time {
             1.0
         } else {
-            (state.clip_time - start_time) / ent.duration.max(0.001)
+            (state.ctx.clip_time - start_time) / dur
         };
-        p_ent = apply_easing(p_raw, &ent.easing);
+        p_ent = ent.easing.apply(p_raw);
     }
 
     if let Some(ex) = state.exit {
@@ -1227,16 +1214,17 @@ fn get_character_progress(
             _ => (char_index, state.total_chars),
         };
         let m_factor = total.saturating_sub(1).saturating_sub(idx) as f32;
-        let start_time = (state.clip_duration - ex.duration - m_factor * ex.delay).max(0.0);
-        let end_time = start_time + ex.duration.max(0.001);
-        let p_raw = if state.clip_time <= start_time {
+        let dur = ex.duration.max(0.001);
+        let start_time = (state.ctx.duration - ex.duration - m_factor * ex.delay).max(0.0);
+        let end_time = start_time + dur;
+        let p_raw = if state.ctx.clip_time <= start_time {
             0.0
-        } else if state.clip_time >= end_time {
+        } else if state.ctx.clip_time >= end_time {
             1.0
         } else {
-            (state.clip_time - start_time) / ex.duration.max(0.001)
+            (state.ctx.clip_time - start_time) / dur
         };
-        p_exit = apply_easing(p_raw, &ex.easing);
+        p_exit = ex.easing.apply(p_raw);
     }
 
     (p_ent, p_exit)
@@ -1246,6 +1234,7 @@ fn get_character_progress(
 mod tests {
     use super::*;
     use crate::config::{TextStartTransform, TextTransition};
+    use crate::eval::Easing;
     use std::borrow::Cow;
 
     fn text_node(lines: Vec<&str>) -> ResolvedNode {
@@ -1284,7 +1273,7 @@ mod tests {
             granularity: Cow::Borrowed("word"),
             delay: 0.1,
             duration: 0.3,
-            easing: Cow::Borrowed("linear"),
+            easing: Easing::Named("linear".to_string()),
             start_transform: Some(TextStartTransform {
                 opacity: Some(0.0),
                 ..Default::default()
@@ -1293,8 +1282,7 @@ mod tests {
         let fonts = HashMap::new();
         let state = RasterizeState {
             font_assets: &fonts,
-            clip_time: 1.8,
-            clip_duration: 2.0,
+            ctx: EvalContext::clip_only(1.8, 2.0, 800, 600),
             entrance: None,
             exit: Some(&exit),
             char_index: 0,
@@ -1304,13 +1292,11 @@ mod tests {
             total_words: 2,
             total_lines: 2,
         };
-        // Word 0 and word 1 on separate lines must both compute cleanly without underflow.
         let (ent0, ex0) = get_character_progress(0, 0, 0, &state);
         let (ent1, ex1) = get_character_progress(5, 1, 1, &state);
         assert_eq!(ent0, 1.0);
         assert_eq!(ent1, 1.0);
         assert!(ex0 > ex1, "first word should exit before last word (ex0={ex0}, ex1={ex1})");
-        // Even an out-of-range word index must not panic.
         let (_, ex_oob) = get_character_progress(99, 99, 0, &state);
         assert!((0.0..=1.0).contains(&ex_oob));
     }
@@ -1322,7 +1308,7 @@ mod tests {
             granularity: Cow::Borrowed("letter"),
             delay: 0.0,
             duration: 2.0,
-            easing: Cow::Borrowed("linear"),
+            easing: Easing::CubicBezier([0.0, 0.0, 1.0, 1.0]),
             start_transform: Some(TextStartTransform {
                 position_offset: Some([0.0, 40.0]),
                 opacity: Some(0.0),
@@ -1330,11 +1316,9 @@ mod tests {
             }),
         };
         let fonts = HashMap::new();
-        // t = 1.5 is past the clip midpoint (1.0) for a 2.0s clip.
         let state = RasterizeState {
             font_assets: &fonts,
-            clip_time: 1.5,
-            clip_duration: 2.0,
+            ctx: EvalContext::clip_only(1.5, 2.0, 800, 600),
             entrance: Some(&entrance),
             exit: None,
             char_index: 0,
@@ -1406,16 +1390,13 @@ mod tests {
             ]),
         };
 
-        let mut resolved = resolve_layout_node(&raw, 0.0, 1.0, 200, 300);
+        let mut resolved = resolve_layout_node(&raw, EvalContext::clip_only(0.0, 1.0, 200, 300));
         let measured = resolved.measure(200.0, 300.0, &font_assets);
-        // Width: max(40, 0, 60) + left/right padding (20) = 80
-        // Height: 40 + 0 + 60 + 2*10 spacing + top/bottom padding (40) = 160
         assert!((measured.width - 80.0).abs() < 1e-3);
         assert!((measured.height - 160.0).abs() < 1e-3);
 
         resolved.arrange(0.0, 0.0, 200.0, 300.0);
         if let ResolvedNodeType::VStack { children, .. } = &resolved.r#type {
-            // Content height = 300 - 40 = 260; fixed = 40 + 60 + 20 = 120; flex spacer = 140.
             assert!((children[0].frame.y - 20.0).abs() < 1e-3);
             assert!((children[1].frame.height - 140.0).abs() < 1e-3);
             assert!((children[2].frame.y - (20.0 + 40.0 + 10.0 + 140.0 + 10.0)).abs() < 1e-3);

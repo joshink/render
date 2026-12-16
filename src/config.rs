@@ -1,13 +1,13 @@
-//! Render spec deserialization and runtime expression / keyframe evaluation.
+//! Render spec deserialization, shader metadata, timeline math, preset
+//! expansion, and semantic validation.
 //!
-//! This module defines the data structures that map to the JSON render
-//! specification, and provides evaluation functions for dynamic properties
-//! including literal values, `evalexpr` expressions, and keyframe arrays
-//! with linear interpolation.
+//! Dynamic property evaluation (expressions, keyframes, easing) lives in
+//! [`crate::eval`].
 
+use crate::error::{RenderError, Result};
+use crate::eval::{evaluate_float, evaluate_vec2, Easing, EvalContext};
 use serde::Deserialize;
-use std::collections::HashMap;
-use evalexpr::{ContextWithMutableVariables, ContextWithMutableFunctions, HashMapContext};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct EffectMetadata {
@@ -68,7 +68,11 @@ pub struct ShaderRegistry {
 impl ShaderRegistry {
     /// Registers effect metadata, replacing any existing entry of the same type.
     pub fn register_effect(&mut self, meta: EffectMetadata) {
-        if let Some(existing) = self.effects.iter_mut().find(|m| m.effect_type == meta.effect_type) {
+        if let Some(existing) = self
+            .effects
+            .iter_mut()
+            .find(|m| m.effect_type == meta.effect_type)
+        {
             *existing = meta;
         } else {
             self.effects.push(meta);
@@ -77,7 +81,11 @@ impl ShaderRegistry {
 
     /// Registers transition metadata, replacing any existing entry of the same type.
     pub fn register_transition(&mut self, meta: TransitionMetadata) {
-        if let Some(existing) = self.transitions.iter_mut().find(|m| m.transition_type == meta.transition_type) {
+        if let Some(existing) = self
+            .transitions
+            .iter_mut()
+            .find(|m| m.transition_type == meta.transition_type)
+        {
             *existing = meta;
         } else {
             self.transitions.push(meta);
@@ -89,7 +97,9 @@ impl ShaderRegistry {
     }
 
     pub fn find_transition(&self, transition_type: &str) -> Option<&TransitionMetadata> {
-        self.transitions.iter().find(|m| m.transition_type == transition_type)
+        self.transitions
+            .iter()
+            .find(|m| m.transition_type == transition_type)
     }
 }
 
@@ -150,8 +160,6 @@ impl OutputConfig {
     }
 
     /// Returns the path with any query parameters stripped.
-    /// Useful for extension-based format detection (e.g. `.mp4` vs `.png`)
-    /// when the path may contain signed-URL query strings.
     pub fn clean_path(&self) -> &str {
         let p = self.path();
         p.split('?').next().unwrap_or(p)
@@ -169,8 +177,7 @@ impl OutputConfig {
     }
 
     /// True when the render produces a video. Mux only ingests video, so a
-    /// `mux://` destination always implies an `.mp4` render regardless of the
-    /// (path-less) scheme.
+    /// `mux://` destination always implies an `.mp4` render.
     pub fn is_movie(&self) -> bool {
         self.is_mux() || self.clean_path().ends_with(".mp4")
     }
@@ -198,8 +205,16 @@ pub struct EncodeConfig {
 }
 
 const X264_PRESETS: [&str; 10] = [
-    "ultrafast", "superfast", "veryfast", "faster", "fast",
-    "medium", "slow", "slower", "veryslow", "placebo",
+    "ultrafast",
+    "superfast",
+    "veryfast",
+    "faster",
+    "fast",
+    "medium",
+    "slow",
+    "slower",
+    "veryslow",
+    "placebo",
 ];
 
 impl EncodeConfig {
@@ -228,8 +243,7 @@ impl EncodeConfig {
 }
 
 /// Parses a bitrate string into bits per second: a number with an optional
-/// `k`/`K` (×1 000) or `m`/`M` (×1 000 000) suffix. Returns `None` for
-/// anything unparseable or non-positive.
+/// `k`/`K` (×1 000) or `m`/`M` (×1 000 000) suffix.
 pub fn parse_bitrate(s: &str) -> Option<u64> {
     let s = s.trim();
     let (num, mult) = match s.char_indices().last()? {
@@ -244,8 +258,7 @@ pub fn parse_bitrate(s: &str) -> Option<u64> {
     Some((v * mult as f64) as u64)
 }
 
-/// Root specification for a render job, containing composition settings,
-/// assets, tracks, and optional audio tracks.
+/// Root specification for a render job.
 #[derive(Deserialize, Debug, Clone)]
 pub struct RenderSpec {
     pub version: String,
@@ -283,7 +296,7 @@ pub struct Composition {
     pub duration: f32,
 }
 
-/// A named asset referenced by clips (video, image, audio, shader, or font).
+/// A named asset referenced by clips (video, image, audio, shader, LUT, or font).
 #[derive(Deserialize, Debug, Clone)]
 #[serde(tag = "type")]
 pub enum Asset {
@@ -299,6 +312,30 @@ pub enum Asset {
     Lut { path: String },
     #[serde(rename = "font")]
     Font { path: String },
+}
+
+impl Asset {
+    pub fn path(&self) -> &str {
+        match self {
+            Asset::Video { path }
+            | Asset::Image { path }
+            | Asset::Audio { path }
+            | Asset::Shader { path }
+            | Asset::Lut { path }
+            | Asset::Font { path } => path,
+        }
+    }
+
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Asset::Video { .. } => "Video",
+            Asset::Image { .. } => "Image",
+            Asset::Audio { .. } => "Audio",
+            Asset::Shader { .. } => "Shader",
+            Asset::Lut { .. } => "LUT",
+            Asset::Font { .. } => "Font",
+        }
+    }
 }
 
 /// A visual track containing an ordered sequence of clips and optional transitions.
@@ -329,15 +366,12 @@ pub struct AudioClip {
     pub duration: f32,
     #[serde(default)]
     pub offset: f32,
-    /// Source-audio in-point in seconds. The engine plays
-    /// `[trim_start, trim_start + duration]` of the asset; defaults to 0
-    /// (play from the start of the source).
     #[serde(default)]
     pub trim_start: f32,
 }
 
 /// Discriminant for the kind of content a clip renders.
-#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ClipType {
     Media,
@@ -346,22 +380,43 @@ pub enum ClipType {
     Effect,
 }
 
+/// Media clip scaling mode relative to the composition canvas.
+#[derive(Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScaleMode {
+    #[default]
+    Fit,
+    Fill,
+    Natural,
+    Stretch,
+}
+
 /// Porter-Duff / Photoshop-style blend mode applied when compositing a clip.
 #[derive(Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BlendMode {
-    #[default] Normal,
-    Multiply, Screen, Overlay, Darken, Lighten,
-    ColorDodge, ColorBurn, HardLight, SoftLight,
-    Difference, Exclusion,
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
 }
 
 impl BlendMode {
-    pub fn as_u32(&self) -> u32 { *self as u32 }
+    pub fn as_u32(self) -> u32 {
+        self as u32
+    }
 }
 
-/// A single visual clip on a track, carrying type-specific params, transform,
-/// effects, and an optional custom shader.
+/// A single visual clip on a track.
 #[derive(Deserialize, Debug, Clone)]
 pub struct Clip {
     pub id: String,
@@ -374,7 +429,7 @@ pub struct Clip {
     #[serde(default)]
     pub trim_start: f32,
     #[serde(default)]
-    pub scale_mode: Option<String>,
+    pub scale_mode: Option<ScaleMode>,
     #[serde(default)]
     pub solid_params: Option<SolidParams>,
     #[serde(default)]
@@ -402,7 +457,6 @@ pub struct SolidParams {
 /// Parameters for a text clip including font selection and styling.
 #[derive(Deserialize, Debug, Clone)]
 pub struct TextParams {
-    // Traditional fields
     pub text: Option<String>,
     pub font: Option<String>,
     pub font_size: Option<serde_json::Value>,
@@ -410,11 +464,9 @@ pub struct TextParams {
     #[serde(default)]
     pub axes: Option<HashMap<String, serde_json::Value>>,
 
-    // Layout fields
     pub kind: Option<String>,
     pub body: Option<LayoutNode>,
 
-    // Transitions
     #[serde(default)]
     pub entrance: Option<TextTransition>,
     #[serde(default)]
@@ -430,8 +482,8 @@ pub struct TextTransition {
     #[serde(default)]
     pub delay: f32,
     pub duration: f32,
-    #[serde(default = "default_easing")]
-    pub easing: std::borrow::Cow<'static, str>,
+    #[serde(default)]
+    pub easing: Easing,
     #[serde(default)]
     pub start_transform: Option<TextStartTransform>,
 }
@@ -452,16 +504,11 @@ fn default_granularity() -> std::borrow::Cow<'static, str> {
     std::borrow::Cow::Borrowed("letter")
 }
 
-fn default_easing() -> std::borrow::Cow<'static, str> {
-    std::borrow::Cow::Borrowed("linear")
-}
-
-
 /// A node in the text layout tree.
 #[derive(Deserialize, Debug, Clone)]
 pub struct LayoutNode {
     #[serde(rename = "type", alias = "kind")]
-    pub r#type: String, // "vstack", "hstack", "zstack", "spacer", "text"
+    pub r#type: String,
     pub spacing: Option<serde_json::Value>,
     pub alignment: Option<String>,
     pub children: Option<Vec<LayoutNode>>,
@@ -474,9 +521,7 @@ pub struct LayoutNode {
     pub axes: Option<HashMap<String, serde_json::Value>>,
 }
 
-
-/// Spatial transform properties (position, scale, rotation, opacity),
-/// each of which may be a literal, expression, or keyframe array.
+/// Spatial transform properties (position, scale, rotation, opacity).
 #[derive(Deserialize, Debug, Clone)]
 pub struct Transform {
     pub position: Option<serde_json::Value>,
@@ -485,7 +530,7 @@ pub struct Transform {
     pub opacity: Option<serde_json::Value>,
 }
 
-/// A named post-processing effect applied to a clip, with optional parameters.
+/// A named post-processing effect applied to a clip.
 #[derive(Deserialize, Debug, Clone)]
 pub struct Effect {
     #[serde(rename = "type")]
@@ -536,25 +581,29 @@ pub struct CompositorParams {
 // Deduplicated clip start-time computation
 // ---------------------------------------------------------------------------
 
-/// Minimal trait exposing the two properties needed to compute absolute
-/// start times for clips arranged sequentially on a track.
 trait HasDurationAndOffset {
     fn duration(&self) -> f32;
     fn offset(&self) -> f32;
 }
 
 impl HasDurationAndOffset for Clip {
-    fn duration(&self) -> f32 { self.duration }
-    fn offset(&self) -> f32 { self.offset }
+    fn duration(&self) -> f32 {
+        self.duration
+    }
+    fn offset(&self) -> f32 {
+        self.offset
+    }
 }
 
 impl HasDurationAndOffset for AudioClip {
-    fn duration(&self) -> f32 { self.duration }
-    fn offset(&self) -> f32 { self.offset }
+    fn duration(&self) -> f32 {
+        self.duration
+    }
+    fn offset(&self) -> f32 {
+        self.offset
+    }
 }
 
-/// Computes absolute start times for a sequence of clips, accumulating
-/// each clip's offset and duration from the track's `start` time.
 fn compute_clip_start_times<T: HasDurationAndOffset>(start: f32, clips: &[T]) -> Vec<f32> {
     let mut start_times = Vec::with_capacity(clips.len());
     let mut current_time = start;
@@ -575,15 +624,17 @@ impl Track {
         let clip_starts = self.get_clip_start_times();
         let mut resolved = Vec::new();
         for tr in &self.transitions {
-            let implicit_start = self.clips.iter()
+            let implicit_start = self
+                .clips
+                .iter()
                 .position(|c| c.id == tr.to)
                 .map(|idx| clip_starts[idx] - tr.duration * 0.5);
-            // Unreachable for specs that passed `validate_references`; guards
-            // against directly constructed Tracks.
             let Some(start_time) = tr.start.or(implicit_start) else {
                 log::error!(
                     "Transition '{}' in track '{}' references unknown clip '{}'; skipping it",
-                    tr.id, self.id, tr.to
+                    tr.id,
+                    self.id,
+                    tr.to
                 );
                 continue;
             };
@@ -603,48 +654,92 @@ impl AudioTrack {
 // Effect parameter helper
 // ---------------------------------------------------------------------------
 
-/// Reads a named float parameter from an effect's params map, evaluating
-/// expressions and keyframes.
-///
-/// # Parameters
-/// * `effect` - The effect to query.
-/// * `key` - The parameter name.
-/// * `clip_time` - The current time relative to the clip start.
-/// * `duration` - The total duration of the clip.
-/// * `w` - The composition width.
-/// * `h` - The composition height.
-/// * `default` - The fallback value if parameter is missing.
-fn read_effect_float(effect: &Effect, key: &str, clip_time: f32, duration: f32, w: u32, h: u32, default: f32) -> f32 {
-    effect.params.as_ref()
+fn read_effect_float(effect: &Effect, key: &str, ctx: EvalContext, default: f32) -> f32 {
+    effect
+        .params
+        .as_ref()
         .and_then(|map| map.get(key))
-        .map(|val| evaluate_float(val, clip_time, duration, w, h, default))
+        .map(|val| evaluate_float(val, ctx, default))
         .unwrap_or(default)
 }
 
 // ---------------------------------------------------------------------------
-// RenderSpec helpers
+// RenderSpec validation, preset expansion, and queries
 // ---------------------------------------------------------------------------
 
 impl RenderSpec {
-    /// Validates every cross-reference in the spec — clip → asset, transition
-    /// → clip, effect/clip → preset, text → font asset — plus the output's
-    /// encode settings, and reports all problems at once, so a bad spec fails
-    /// fast with a complete list instead of silently rendering wrong output
-    /// (missing media becomes transparent, missing presets/fonts/audio are
-    /// dropped).
-    pub fn validate_references(&self) -> Result<(), String> {
+    /// Validates composition settings, encode settings, required clip fields,
+    /// and every cross-reference (clip → asset, transition → clip,
+    /// effect/clip → preset, text → font asset), reporting all problems at once.
+    pub fn validate(&self) -> Result<()> {
         let mut errors = Vec::new();
+
+        if self.composition.width == 0 || self.composition.height == 0 {
+            errors.push(format!(
+                "composition: width and height must be positive, got {}x{}",
+                self.composition.width, self.composition.height
+            ));
+        }
+        if self.composition.fps == 0 {
+            errors.push("composition: fps must be positive, got 0".to_string());
+        }
+        if !self.composition.duration.is_finite() || self.composition.duration < 0.0 {
+            errors.push(format!(
+                "composition: duration must be a finite non-negative number, got {}",
+                self.composition.duration
+            ));
+        }
+        if self.output.path().trim().is_empty() {
+            errors.push("output: path must not be empty".to_string());
+        }
 
         if let Some(encode) = self.output.encode() {
             encode.collect_errors(&mut errors);
         }
 
         for track in &self.tracks {
-            let clip_ids: std::collections::HashSet<&str> =
-                track.clips.iter().map(|c| c.id.as_str()).collect();
+            let clip_ids: HashSet<&str> = track.clips.iter().map(|c| c.id.as_str()).collect();
 
             for clip in &track.clips {
                 let context = format!("track '{}', clip '{}'", track.id, clip.id);
+                if !clip.duration.is_finite() || clip.duration <= 0.0 {
+                    errors.push(format!(
+                        "{context}: duration must be finite and positive, got {}",
+                        clip.duration
+                    ));
+                }
+                if !clip.offset.is_finite() || clip.offset < 0.0 {
+                    errors.push(format!(
+                        "{context}: offset must be finite and non-negative, got {}",
+                        clip.offset
+                    ));
+                }
+                if !clip.trim_start.is_finite() || clip.trim_start < 0.0 {
+                    errors.push(format!(
+                        "{context}: trim_start must be finite and non-negative, got {}",
+                        clip.trim_start
+                    ));
+                }
+
+                match clip.clip_type {
+                    ClipType::Media => {
+                        if clip.asset.is_none() {
+                            errors.push(format!("{context}: media clip is missing `asset`"));
+                        }
+                    }
+                    ClipType::Solid => {
+                        if clip.solid_params.is_none() {
+                            errors.push(format!("{context}: solid clip is missing `solid_params`"));
+                        }
+                    }
+                    ClipType::Text => {
+                        if clip.text_params.is_none() {
+                            errors.push(format!("{context}: text clip is missing `text_params`"));
+                        }
+                    }
+                    ClipType::Effect => {}
+                }
+
                 if let Some(asset_id) = &clip.asset {
                     match self.assets.get(asset_id) {
                         None => errors.push(format!(
@@ -676,6 +771,12 @@ impl RenderSpec {
             }
 
             for tr in &track.transitions {
+                if !tr.duration.is_finite() || tr.duration <= 0.0 {
+                    errors.push(format!(
+                        "track '{}': transition '{}' duration must be finite and positive, got {}",
+                        track.id, tr.id, tr.duration
+                    ));
+                }
                 for (field, target) in [("from", &tr.from), ("to", &tr.to)] {
                     if !clip_ids.contains(target.as_str()) {
                         let listed: Vec<&str> =
@@ -684,7 +785,11 @@ impl RenderSpec {
                             "track '{}': transition '{}' `{field}` references unknown clip '{target}' (clips in track: {})",
                             track.id,
                             tr.id,
-                            if listed.is_empty() { "<none>".to_string() } else { listed.join(", ") }
+                            if listed.is_empty() {
+                                "<none>".to_string()
+                            } else {
+                                listed.join(", ")
+                            }
                         ));
                     }
                 }
@@ -694,6 +799,12 @@ impl RenderSpec {
         if let Some(audio_tracks) = &self.audio_tracks {
             for track in audio_tracks {
                 for clip in &track.clips {
+                    if !clip.duration.is_finite() || clip.duration <= 0.0 {
+                        errors.push(format!(
+                            "audio track '{}', clip '{}': duration must be finite and positive, got {}",
+                            track.id, clip.id, clip.duration
+                        ));
+                    }
                     match self.assets.get(&clip.asset) {
                         None => errors.push(format!(
                             "audio track '{}', clip '{}': references unknown asset '{}'",
@@ -709,8 +820,6 @@ impl RenderSpec {
             }
         }
 
-        // Presets nest: validate references inside every definition too, so a
-        // broken inner reference is caught even before some clip uses it.
         if let Some(presets) = &self.presets {
             for def in presets {
                 self.check_effect_presets(
@@ -725,17 +834,16 @@ impl RenderSpec {
         if errors.is_empty() {
             Ok(())
         } else {
-            Err(format!(
-                "Spec validation failed with {} broken reference{}:\n  - {}",
+            Err(RenderError::Validation(format!(
+                "Spec validation failed with {} error{}:\n  - {}",
                 errors.len(),
                 if errors.len() == 1 { "" } else { "s" },
                 errors.join("\n  - ")
-            ))
+            )))
         }
     }
 
     fn check_font_ref(&self, font_id: &str, context: &str, errors: &mut Vec<String>) {
-        // An empty/omitted font falls back to the built-in approximation.
         if font_id.is_empty() {
             return;
         }
@@ -783,8 +891,6 @@ impl RenderSpec {
         errors: &mut Vec<String>,
         visiting: &mut Vec<String>,
     ) {
-        // Both cases below are hard errors because expand_effects truncates
-        // at depth > 5 at render time, silently dropping the chain's effects.
         if visiting.iter().any(|n| n == name) {
             errors.push(format!(
                 "{context}: preset cycle detected ({} → {name})",
@@ -832,11 +938,7 @@ impl RenderSpec {
         }
     }
 
-    /// Collects every shader pipeline id this spec can dispatch at render
-    /// time — effect shaders, Effect-clip shaders, and transition shaders,
-    /// with presets expanded statically — paired with a context string for
-    /// error messages. Used after pipeline compilation to verify the compiled
-    /// set covers the spec before the frame loop starts.
+    /// Collects every shader pipeline id this spec can dispatch at render time.
     pub fn collect_required_shader_ids(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
         for track in &self.tracks {
@@ -852,7 +954,10 @@ impl RenderSpec {
                 self.collect_effect_shader_ids(&clip.effects, &context, &mut out, &mut Vec::new());
             }
             for tr in &track.transitions {
-                let id = tr.shader.clone().unwrap_or_else(|| tr.transition_type.clone());
+                let id = tr
+                    .shader
+                    .clone()
+                    .unwrap_or_else(|| tr.transition_type.clone());
                 out.push((format!("track '{}', transition '{}'", track.id, tr.id), id));
             }
         }
@@ -871,7 +976,10 @@ impl RenderSpec {
                 let name = effect.preset.as_ref().unwrap_or(&effect.effect_type);
                 self.collect_preset_shader_ids(name, context, out, visiting);
             } else {
-                let id = effect.shader.clone().unwrap_or_else(|| effect.effect_type.clone());
+                let id = effect
+                    .shader
+                    .clone()
+                    .unwrap_or_else(|| effect.effect_type.clone());
                 out.push((context.to_string(), id));
             }
         }
@@ -884,8 +992,6 @@ impl RenderSpec {
         out: &mut Vec<(String, String)>,
         visiting: &mut Vec<String>,
     ) {
-        // Unknown presets, cycles, and over-deep nesting are already reported
-        // by `validate_references`; just stop descending here.
         if visiting.iter().any(|n| n == name) || visiting.len() > 5 {
             return;
         }
@@ -901,19 +1007,9 @@ impl RenderSpec {
         visiting.pop();
     }
 
-    /// Recursively expands all presets in a list of effects into concrete (non-preset) effects.
-    pub fn expand_effects(
-        &self,
-        effects: &[Effect],
-        clip_time: f32,
-        duration: f32,
-        w: u32,
-        h: u32,
-        depth: usize,
-    ) -> Vec<Effect> {
+    /// Recursively expands all presets in a list of effects into concrete effects.
+    pub fn expand_effects(&self, effects: &[Effect], ctx: EvalContext, depth: usize) -> Vec<Effect> {
         if depth > 5 {
-            // Unreachable for specs that passed `validate_references`, which
-            // rejects cycles and >5-level nesting; guards direct construction.
             log::error!("Preset nesting exceeded depth 5; dropping the remaining effects");
             return Vec::new();
         }
@@ -921,23 +1017,23 @@ impl RenderSpec {
         for effect in effects {
             if effect.effect_type == "preset" || effect.preset.is_some() {
                 let preset_name = effect.preset.as_ref().unwrap_or(&effect.effect_type);
-                let preset_def = self.presets.as_ref().and_then(|list| {
-                    list.iter().find(|p| &p.name == preset_name)
-                });
+                let preset_def = self
+                    .presets
+                    .as_ref()
+                    .and_then(|list| list.iter().find(|p| &p.name == preset_name));
                 if let Some(def) = preset_def {
                     let mut resolved_inputs = HashMap::new();
                     for input in &def.inputs {
-                        let val = effect.params.as_ref()
+                        let val = effect
+                            .params
+                            .as_ref()
                             .and_then(|p| p.get(&input.name))
                             .unwrap_or(&input.default_value);
-                        
+
                         let resolved_val = match input.input_type.as_str() {
-                            "float" => {
-                                let f = evaluate_float(val, clip_time, duration, w, h, 0.0);
-                                serde_json::Value::from(f)
-                            }
+                            "float" => serde_json::Value::from(evaluate_float(val, ctx, 0.0)),
                             "vec2" => {
-                                let v = evaluate_vec2(val, clip_time, duration, w, h, [0.0, 0.0]);
+                                let v = evaluate_vec2(val, ctx, [0.0, 0.0]);
                                 serde_json::Value::from(v.to_vec())
                             }
                             _ => {
@@ -965,7 +1061,7 @@ impl RenderSpec {
                         sub_filters.push(resolved_filter);
                     }
 
-                    let expanded_sub = self.expand_effects(&sub_filters, clip_time, duration, w, h, depth + 1);
+                    let expanded_sub = self.expand_effects(&sub_filters, ctx, depth + 1);
                     expanded.extend(expanded_sub);
                 } else {
                     log::error!("Preset '{}' not found in RenderSpec presets!", preset_name);
@@ -1039,8 +1135,9 @@ impl RenderSpec {
                     if let Some(ref asset_id) = clip.asset {
                         if let Some(asset) = self.assets.get(asset_id) {
                             match asset {
-                                Asset::Image { path } => return Some(path.clone()),
-                                Asset::Video { path } => return Some(path.clone()),
+                                Asset::Image { path } | Asset::Video { path } => {
+                                    return Some(path.clone())
+                                }
                                 _ => {}
                             }
                         }
@@ -1060,15 +1157,22 @@ impl RenderSpec {
                     let absolute_start = start_times[idx];
                     match self.assets.get(&clip.asset) {
                         Some(Asset::Audio { path }) | Some(Asset::Video { path }) => {
-                            list.push((path.clone(), absolute_start, clip.duration, clip.trim_start));
+                            list.push((
+                                path.clone(),
+                                absolute_start,
+                                clip.duration,
+                                clip.trim_start,
+                            ));
                         }
                         Some(_) => log::warn!(
                             "Audio clip '{}' references asset '{}', which is not audio or video; skipping it",
-                            clip.id, clip.asset
+                            clip.id,
+                            clip.asset
                         ),
                         None => log::warn!(
                             "Audio clip '{}' references unknown asset '{}'; skipping it",
-                            clip.id, clip.asset
+                            clip.id,
+                            clip.asset
                         ),
                     }
                 }
@@ -1090,8 +1194,14 @@ impl RenderSpec {
                 let clip_start = start_times[idx];
                 let clip_end = clip_start + clip.duration;
 
-                events.push((clip_start, format!("Track '{}' - Clip '{}' starts", track.id, clip.id)));
-                events.push((clip_end, format!("Track '{}' - Clip '{}' ends", track.id, clip.id)));
+                events.push((
+                    clip_start,
+                    format!("Track '{}' - Clip '{}' starts", track.id, clip.id),
+                ));
+                events.push((
+                    clip_end,
+                    format!("Track '{}' - Clip '{}' ends", track.id, clip.id),
+                ));
 
                 if let Some(ref text) = clip.text_params {
                     if text.entrance.is_some() || text.exit.is_some() {
@@ -1109,19 +1219,32 @@ impl RenderSpec {
                                 let mut t = check.time_start;
                                 while t < clip.duration {
                                     let abs_time = clip_start + t;
+                                    let ctx = EvalContext::new(
+                                        abs_time,
+                                        t,
+                                        clip.duration,
+                                        self.composition.width,
+                                        self.composition.height,
+                                    );
                                     let mut expl = check.format.clone();
                                     if let Some(ref param_name) = check.param_name {
-                                        let default_val = meta.params.iter()
+                                        let default_val = meta
+                                            .params
+                                            .iter()
                                             .find(|p| &p.name == param_name)
                                             .map(|p| p.default)
                                             .unwrap_or(1.0);
-                                        let val = read_effect_float(effect, param_name, t, clip.duration, self.composition.width, self.composition.height, default_val);
+                                        let val =
+                                            read_effect_float(effect, param_name, ctx, default_val);
                                         let replacement = if val > 0.5 { "ON" } else { "OFF" };
                                         expl = expl.replace("{}", replacement);
                                     }
                                     events.push((
                                         abs_time,
-                                        format!("Track '{}' - Clip '{}' - {}", track.id, clip.id, expl),
+                                        format!(
+                                            "Track '{}' - Clip '{}' - {}",
+                                            track.id, clip.id, expl
+                                        ),
                                     ));
                                     t += check.time_step;
                                 }
@@ -1139,27 +1262,36 @@ impl RenderSpec {
                             let mut t = check.time_start;
                             while t < tr.duration {
                                 let abs_time = start_time + t;
+                                let ctx = EvalContext::new(
+                                    abs_time,
+                                    t,
+                                    tr.duration,
+                                    self.composition.width,
+                                    self.composition.height,
+                                );
                                 let mut expl = check.format.clone();
                                 if let Some(ref param_name) = check.param_name {
-                                    let default_val = meta.params.iter()
+                                    let default_val = meta
+                                        .params
+                                        .iter()
                                         .find(|p| &p.name == param_name)
                                         .map(|p| p.default)
                                         .unwrap_or(1.0);
-                                    let val = if let Some(ref map) = tr.params {
-                                        if let Some(val) = map.get(param_name) {
-                                            evaluate_float(val, t, tr.duration, self.composition.width, self.composition.height, default_val)
-                                        } else {
-                                            default_val
-                                        }
-                                    } else {
-                                        default_val
-                                    };
+                                    let val = tr
+                                        .params
+                                        .as_ref()
+                                        .and_then(|map| map.get(param_name))
+                                        .map(|v| evaluate_float(v, ctx, default_val))
+                                        .unwrap_or(default_val);
                                     let replacement = if val > 0.5 { "ON" } else { "OFF" };
                                     expl = expl.replace("{}", replacement);
                                 }
                                 events.push((
                                     abs_time,
-                                    format!("Track '{}' - Transition '{}' - {}", track.id, tr.id, expl),
+                                    format!(
+                                        "Track '{}' - Transition '{}' - {}",
+                                        track.id, tr.id, expl
+                                    ),
                                 ));
                                 t += check.time_step;
                             }
@@ -1178,40 +1310,45 @@ impl RenderSpec {
 // ---------------------------------------------------------------------------
 
 impl Clip {
-    pub fn eval_position(&self, t: f32, w: u32, h: u32) -> [f32; 2] {
-        self.transform.as_ref()
+    pub fn eval_position(&self, ctx: EvalContext) -> [f32; 2] {
+        let center = [ctx.width as f32 * 0.5, ctx.height as f32 * 0.5];
+        self.transform
+            .as_ref()
             .and_then(|tr| tr.position.as_ref())
-            .map(|v| evaluate_vec2(v, t, self.duration, w, h, [w as f32 * 0.5, h as f32 * 0.5]))
-            .unwrap_or([w as f32 * 0.5, h as f32 * 0.5])
+            .map(|v| evaluate_vec2(v, ctx, center))
+            .unwrap_or(center)
     }
 
-    pub fn eval_scale(&self, t: f32, w: u32, h: u32) -> [f32; 2] {
-        self.transform.as_ref()
+    pub fn eval_scale(&self, ctx: EvalContext) -> [f32; 2] {
+        self.transform
+            .as_ref()
             .and_then(|tr| tr.scale.as_ref())
-            .map(|v| evaluate_vec2(v, t, self.duration, w, h, [1.0, 1.0]))
+            .map(|v| evaluate_vec2(v, ctx, [1.0, 1.0]))
             .unwrap_or([1.0, 1.0])
     }
 
-    pub fn eval_rotation(&self, t: f32, w: u32, h: u32) -> f32 {
-        self.transform.as_ref()
+    pub fn eval_rotation(&self, ctx: EvalContext) -> f32 {
+        self.transform
+            .as_ref()
             .and_then(|tr| tr.rotation.as_ref())
-            .map(|v| evaluate_float(v, t, self.duration, w, h, 0.0))
+            .map(|v| evaluate_float(v, ctx, 0.0))
             .unwrap_or(0.0)
     }
 
-    pub fn eval_opacity(&self, t: f32, w: u32, h: u32) -> f32 {
-        self.transform.as_ref()
+    pub fn eval_opacity(&self, ctx: EvalContext) -> f32 {
+        self.transform
+            .as_ref()
             .and_then(|tr| tr.opacity.as_ref())
-            .map(|v| evaluate_float(v, t, self.duration, w, h, 1.0))
+            .map(|v| evaluate_float(v, ctx, 1.0))
             .unwrap_or(1.0)
     }
 
-    pub fn eval_compositor_params(&self, clip_time: f32, spec: &RenderSpec) -> CompositorParams {
-        let position = self.eval_position(clip_time, spec.composition.width, spec.composition.height);
-        let scale = self.eval_scale(clip_time, spec.composition.width, spec.composition.height);
-        let rotation = self.eval_rotation(clip_time, spec.composition.width, spec.composition.height);
-        let opacity = self.eval_opacity(clip_time, spec.composition.width, spec.composition.height);
-        let blend_mode_u32 = self.blend_mode.as_ref().map(|b| b.as_u32()).unwrap_or(0);
+    pub fn eval_compositor_params(&self, ctx: EvalContext) -> CompositorParams {
+        let position = self.eval_position(ctx);
+        let scale = self.eval_scale(ctx);
+        let rotation = self.eval_rotation(ctx);
+        let opacity = self.eval_opacity(ctx);
+        let blend_mode_u32 = self.blend_mode.unwrap_or_default().as_u32();
 
         // Per-clip effects (including grayscale and brightness) are dispatched
         // uniformly via the effect pipeline so they apply in declared order
@@ -1231,714 +1368,25 @@ impl Clip {
     }
 }
 
-pub fn eval_built_in_effects_from_effects(effects: &[Effect], clip_time: f32, duration: f32, w: u32, h: u32) -> (u32, f32) {
-    let mut grayscale = 0u32;
-    let mut brightness = 1.0f32;
-    for effect in effects {
-        if effect.effect_type == "grayscale" {
-            let val = read_effect_float(effect, "enabled", clip_time, duration, w, h, 1.0);
-            if val > 0.5 {
-                grayscale = 1;
-            }
-        } else if effect.effect_type == "brightness" {
-            brightness = read_effect_float(effect, "factor", clip_time, duration, w, h, 1.0);
-        }
-    }
-    (grayscale, brightness)
-}
-
-/// Resolves the LUT asset id referenced by an effect whose metadata declares a
-/// `lut`-typed parameter. Mirrors [`get_depth_map_asset_id_from_effects`].
-pub fn get_lut_asset_id_from_effects(registry: &ShaderRegistry, effects: &[Effect]) -> Option<String> {
-    for effect in effects {
-        if let Some(meta) = registry.find_effect(&effect.effect_type) {
-            for param in &meta.params {
-                if param.param_type == "lut" {
-                    if let Some(ref params) = effect.params {
-                        if let Some(val) = params.get(&param.name) {
-                            if let Some(s) = val.as_str() {
-                                return Some(s.to_string());
-                            }
-                        }
-                    }
+/// Resolves the first asset id referenced by an effect whose metadata declares
+/// a parameter of `param_type` (e.g. `"lut"` or `"depth_map"`).
+pub fn get_typed_asset_id_from_effect(
+    registry: &ShaderRegistry,
+    effect: &Effect,
+    param_type: &str,
+) -> Option<String> {
+    let meta = registry.find_effect(&effect.effect_type)?;
+    let params = effect.params.as_ref()?;
+    for param in &meta.params {
+        if param.param_type == param_type {
+            if let Some(s) = params.get(&param.name).and_then(|v| v.as_str()) {
+                if !s.is_empty() {
+                    return Some(s.to_string());
                 }
             }
         }
     }
     None
-}
-
-pub fn get_depth_map_asset_id_from_effects(registry: &ShaderRegistry, effects: &[Effect]) -> Option<String> {
-    for effect in effects {
-        if let Some(meta) = registry.find_effect(&effect.effect_type) {
-            for param in &meta.params {
-                if param.param_type == "depth_map" {
-                    if let Some(ref params) = effect.params {
-                        if let Some(val) = params.get(&param.name) {
-                            if let Some(s) = val.as_str() {
-                                return Some(s.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Recursively scans any JSON value (whether in a Transform, Effect, or LayoutNode)
-/// and pre-sorts keyframe arrays by the "time" field.
-pub fn sort_value_keyframes(val: &mut serde_json::Value) {
-    match val {
-        serde_json::Value::Array(arr) => {
-            if !arr.is_empty() && arr[0].is_object() && arr[0].get("time").is_some() {
-                arr.sort_by(|a, b| {
-                    let t_a = a.get("time").and_then(|t| t.as_f64()).unwrap_or(0.0);
-                    let t_b = b.get("time").and_then(|t| t.as_f64()).unwrap_or(0.0);
-                    t_a.partial_cmp(&t_b).unwrap_or(std::cmp::Ordering::Equal)
-                });
-            } else {
-                for item in arr {
-                    sort_value_keyframes(item);
-                }
-            }
-        }
-        serde_json::Value::Object(obj) => {
-            for (_, v) in obj {
-                sort_value_keyframes(v);
-            }
-        }
-        _ => {}
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Expression / keyframe evaluators
-// ---------------------------------------------------------------------------
-
-
-/// Maps a normalised progress `t` ∈ [0,1] through a named easing curve.
-/// Recognises the documented set (`linear`, `ease_in`, `ease_out`,
-/// `ease_in_out`); unknown names fall back to linear.
-fn apply_named_easing(t: f32, easing: &str) -> f32 {
-    match easing.to_ascii_lowercase().as_str() {
-        "ease_in" | "ease-in" => t * t,
-        "ease_out" | "ease-out" => t * (2.0 - t),
-        "ease_in_out" | "ease-in-out" => t * t * (3.0 - 2.0 * t),
-        _ => t, // "linear" or unknown
-    }
-}
-
-/// Evaluates a CSS-style `cubic-bezier(x1, y1, x2, y2)` easing curve with fixed
-/// endpoints P0=(0,0) and P3=(1,1). Given an input progress `t` (the x value),
-/// solves for the curve parameter `s` such that x(s)=t via Newton–Raphson, then
-/// returns the corresponding y(s).
-fn cubic_bezier_ease(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    // Cubic Bézier component with p0=0, p3=1 and the two given control points.
-    let bezier = |s: f32, c1: f32, c2: f32| {
-        let u = 1.0 - s;
-        3.0 * u * u * s * c1 + 3.0 * u * s * s * c2 + s * s * s
-    };
-    let bezier_dx = |s: f32, c1: f32, c2: f32| {
-        let u = 1.0 - s;
-        3.0 * u * u * c1 + 6.0 * u * s * (c2 - c1) + 3.0 * s * s * (1.0 - c2)
-    };
-    // Newton–Raphson, seeded at s=t; the x-curve is monotonic for valid control
-    // points so a handful of iterations converges tightly.
-    let mut s = t;
-    for _ in 0..8 {
-        let x = bezier(s, x1, x2) - t;
-        if x.abs() < 1e-5 {
-            break;
-        }
-        let dx = bezier_dx(s, x1, x2);
-        if dx.abs() < 1e-6 {
-            break;
-        }
-        s = (s - x / dx).clamp(0.0, 1.0);
-    }
-    bezier(s, y1, y2)
-}
-
-/// Resolves the eased progress for a keyframe segment. `easing` is the optional
-/// `"easing"` field on the *segment-start* keyframe and may be a string
-/// (`"ease_out"`) or a 4-element cubic-bezier array `[x1, y1, x2, y2]`.
-fn apply_keyframe_easing(progress: f32, easing: Option<&serde_json::Value>) -> f32 {
-    match easing {
-        Some(serde_json::Value::String(s)) => apply_named_easing(progress, s),
-        Some(serde_json::Value::Array(arr)) if arr.len() == 4 => {
-            let c: Vec<f32> = arr.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect();
-            cubic_bezier_ease(progress, c[0], c[1], c[2], c[3])
-        }
-        _ => progress,
-    }
-}
-
-/// Minimum keyframe segment span used to avoid division by zero when two
-/// keyframes share (or nearly share) the same timestamp.
-const MIN_KEYFRAME_SPAN: f32 = 0.0001;
-
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + t * (b - a)
-}
-
-/// Shared keyframe-interpolation core behind [`evaluate_float`],
-/// [`evaluate_vec2`], and [`evaluate_vec4`].
-///
-/// Expects `arr` to be a keyframe array (`[{ "time": t, "value": v, "easing"?: e }, ...]`)
-/// and returns `None` if it isn't shaped like one — callers fall back to their
-/// other interpretations (literal, scalar broadcast, expression) or default.
-/// `parse_value` decodes a keyframe's `"value"` field into `T`; `lerp_t`
-/// interpolates between two decoded values.
-///
-/// Semantics: a single keyframe is a constant; `clip_time` before the first /
-/// after the last keyframe clamps to that keyframe's value; otherwise the
-/// surrounding pair is found and interpolated, with the easing taken from the
-/// segment-start keyframe (see [`apply_keyframe_easing`]). Malformed
-/// keyframes are skipped, matching the historical lenient behaviour.
-fn evaluate_keyframes<T: Copy>(
-    arr: &[serde_json::Value],
-    clip_time: f32,
-    parse_value: impl Fn(&serde_json::Value) -> Option<T>,
-    lerp_t: impl Fn(T, T, f32) -> T,
-) -> Option<T> {
-    if arr.is_empty() || !arr[0].is_object() || arr[0].get("time").is_none() {
-        return None;
-    }
-    let get_kf = |item: &serde_json::Value| -> Option<(f32, T)> {
-        let t = item.get("time")?.as_f64()? as f32;
-        let v = parse_value(item.get("value")?)?;
-        Some((t, v))
-    };
-
-    if arr.len() == 1 {
-        return get_kf(&arr[0]).map(|(_, v)| v);
-    }
-
-    // Clamp outside the keyframed range.
-    if let Some((t0, v0)) = get_kf(&arr[0]) {
-        if clip_time <= t0 {
-            return Some(v0);
-        }
-    }
-    if let Some((tn, vn)) = get_kf(&arr[arr.len() - 1]) {
-        if clip_time >= tn {
-            return Some(vn);
-        }
-    }
-
-    // Find the segment containing clip_time and interpolate within it.
-    for i in 0..arr.len() - 1 {
-        if let (Some((t1, v1)), Some((t2, v2))) = (get_kf(&arr[i]), get_kf(&arr[i + 1])) {
-            if clip_time >= t1 && clip_time <= t2 {
-                let raw = (clip_time - t1) / (t2 - t1).max(MIN_KEYFRAME_SPAN);
-                let progress = apply_keyframe_easing(raw, arr[i].get("easing"));
-                return Some(lerp_t(v1, v2, progress));
-            }
-        }
-    }
-    None
-}
-
-/// Evaluates a JSON value as a single `f32`. The value may be:
-/// - A **literal number** — returned directly.
-/// - An **expression object** `{ "expression": "..." }` — evaluated via `evalexpr`.
-/// - A **keyframe array** `[{ "time": t, "value": v }, ...]` — linearly interpolated.
-/// - `null` or unrecognised — returns `default`.
-pub fn evaluate_float(value: &serde_json::Value, clip_time: f32, duration: f32, width: u32, height: u32, default: f32) -> f32 {
-    // Null → default
-    if value.is_null() {
-        return default;
-    }
-    // Literal number
-    if let Some(num) = value.as_f64() {
-        return num as f32;
-    }
-    // Literal bool (packed as 0/1 by bool-typed shader params)
-    if let Some(b) = value.as_bool() {
-        return if b { 1.0 } else { 0.0 };
-    }
-    // Expression object: { "expression": "<expr>" }
-    if let Some(obj) = value.as_object() {
-        if let Some(expr_val) = obj.get("expression") {
-            if let Some(expr_str) = expr_val.as_str() {
-                return evaluate_simple_expression(expr_str, clip_time, duration, width, height, default);
-            }
-        }
-    }
-    // Keyframe array: [{ "time": <f32>, "value": <f32> }, ...]
-    if let Some(arr) = value.as_array() {
-        let parse = |v: &serde_json::Value| v.as_f64().map(|n| n as f32);
-        if let Some(v) = evaluate_keyframes(arr, clip_time, parse, lerp) {
-            return v;
-        }
-    }
-    // Unrecognized shape (bare string, object without `expression`, malformed
-    // keyframes): warn once instead of silently becoming the default.
-    let key = value.to_string();
-    warn_expression_once(&key, || {
-        format!("Could not evaluate {} as a number; using default {}", key, default)
-    });
-    default
-}
-
-/// Splits a string on commas that are not nested inside parentheses or
-/// brackets, so a vec2 expression like `clamp(x, 0, 1), y` separates into its
-/// two components rather than fragmenting the inner function arguments.
-fn split_top_level_commas(s: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth: i32 = 0;
-    let mut start = 0;
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth -= 1,
-            ',' if depth == 0 => {
-                parts.push(&s[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(&s[start..]);
-    parts
-}
-
-/// Evaluates a JSON value as an `[f32; 2]` vector. The value may be:
-/// - A **literal 2-element array** `[x, y]` — returned directly.
-/// - A **scalar number** — broadcast to `[n, n]`.
-/// - A **keyframe array** `[{ "time": t, "value": [x, y] }, ...]` — linearly interpolated.
-/// - An **expression object** with a bracketed pair `"[exprX, exprY]"` — each component evaluated.
-/// - `null` or unrecognised — returns `default`.
-pub fn evaluate_vec2(value: &serde_json::Value, clip_time: f32, duration: f32, width: u32, height: u32, default: [f32; 2]) -> [f32; 2] {
-    // Null → default
-    if value.is_null() {
-        return default;
-    }
-    if let Some(arr) = value.as_array() {
-        // Literal 2-element array: [x, y]
-        if arr.len() == 2 {
-            if let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) {
-                return [x as f32, y as f32];
-            }
-        }
-        // Keyframe array: [{ "time": t, "value": [x, y] | n }, ...]
-        // A keyframe value may be a 2-element array or a scalar broadcast.
-        let parse = |v_val: &serde_json::Value| -> Option<[f32; 2]> {
-            if let Some(v_arr) = v_val.as_array() {
-                if v_arr.len() != 2 {
-                    return None;
-                }
-                Some([v_arr[0].as_f64()? as f32, v_arr[1].as_f64()? as f32])
-            } else {
-                v_val.as_f64().map(|n| [n as f32; 2])
-            }
-        };
-        let lerp2 = |a: [f32; 2], b: [f32; 2], t: f32| std::array::from_fn(|i| lerp(a[i], b[i], t));
-        if let Some(v) = evaluate_keyframes(arr, clip_time, parse, lerp2) {
-            return v;
-        }
-    }
-    // Scalar number broadcast to both components
-    if let Some(num) = value.as_f64() {
-        return [num as f32, num as f32];
-    }
-    // Expression object with bracketed pair: { "expression": "[exprX, exprY]" }
-    if let Some(obj) = value.as_object() {
-        if let Some(expr_val) = obj.get("expression") {
-            if let Some(expr_str) = expr_val.as_str() {
-                if expr_str.starts_with('[') && expr_str.ends_with(']') {
-                    let inner = &expr_str[1..expr_str.len() - 1];
-                    let parts = split_top_level_commas(inner);
-                    if parts.len() == 2 {
-                        let x = evaluate_simple_expression(parts[0].trim(), clip_time, duration, width, height, default[0]);
-                        let y = evaluate_simple_expression(parts[1].trim(), clip_time, duration, width, height, default[1]);
-                        return [x, y];
-                    }
-                }
-            }
-        }
-    }
-    default
-}
-
-pub fn evaluate_scale_vec2(value: &Option<serde_json::Value>, default: [f32; 2]) -> [f32; 2] {
-    if let Some(val) = value {
-        if let Some(arr) = val.as_array() {
-            if arr.len() == 2 {
-                if let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) {
-                    return [x as f32, y as f32];
-                }
-            }
-        } else if let Some(num) = val.as_f64() {
-            return [num as f32, num as f32];
-        }
-    }
-    default
-}
-
-
-/// Evaluates a JSON value as an `[f32; 4]` color vector.
-pub fn evaluate_vec4(value: &serde_json::Value, clip_time: f32, duration: f32, width: u32, height: u32, default: [f32; 4]) -> [f32; 4] {
-    if value.is_null() {
-        return default;
-    }
-    if let Some(arr) = value.as_array() {
-        if arr.len() == 4 {
-            let r = evaluate_float(&arr[0], clip_time, duration, width, height, default[0]);
-            let g = evaluate_float(&arr[1], clip_time, duration, width, height, default[1]);
-            let b = evaluate_float(&arr[2], clip_time, duration, width, height, default[2]);
-            let a = evaluate_float(&arr[3], clip_time, duration, width, height, default[3]);
-            return [r, g, b, a];
-        }
-        // Keyframes: [{ "time": t, "value": [r,g,b,a] | scalar }, ...]
-        // A keyframe value may be a 4-element array or a scalar broadcast.
-        let parse = |v_val: &serde_json::Value| -> Option<[f32; 4]> {
-            if let Some(v_arr) = v_val.as_array() {
-                if v_arr.len() != 4 {
-                    return None;
-                }
-                Some([
-                    v_arr[0].as_f64()? as f32,
-                    v_arr[1].as_f64()? as f32,
-                    v_arr[2].as_f64()? as f32,
-                    v_arr[3].as_f64()? as f32,
-                ])
-            } else {
-                v_val.as_f64().map(|n| [n as f32; 4])
-            }
-        };
-        let lerp4 = |a: [f32; 4], b: [f32; 4], t: f32| std::array::from_fn(|i| lerp(a[i], b[i], t));
-        if let Some(v) = evaluate_keyframes(arr, clip_time, parse, lerp4) {
-            return v;
-        }
-    }
-    if let Some(num) = value.as_f64() {
-        let val_f = num as f32;
-        return [val_f, val_f, val_f, val_f];
-    }
-    default
-}
-
-/// Evaluates a JSON value as padding: [top, right, bottom, left]
-pub fn evaluate_padding(value: &serde_json::Value, clip_time: f32, duration: f32, width: u32, height: u32, default: [f32; 4]) -> [f32; 4] {
-    if value.is_null() {
-        return default;
-    }
-    if let Some(arr) = value.as_array() {
-        if arr.len() == 4 {
-            let t = evaluate_float(&arr[0], clip_time, duration, width, height, 0.0);
-            let r = evaluate_float(&arr[1], clip_time, duration, width, height, 0.0);
-            let b = evaluate_float(&arr[2], clip_time, duration, width, height, 0.0);
-            let l = evaluate_float(&arr[3], clip_time, duration, width, height, 0.0);
-            return [t, r, b, l];
-        } else if arr.len() == 2 {
-            let v = evaluate_float(&arr[0], clip_time, duration, width, height, 0.0);
-            let h = evaluate_float(&arr[1], clip_time, duration, width, height, 0.0);
-            return [v, h, v, h];
-        }
-    }
-    let p = evaluate_float(value, clip_time, duration, width, height, default[0]);
-    [p, p, p, p]
-}
-
-use std::sync::{OnceLock, Mutex};
-use std::cell::Cell;
-
-static BASE_CONTEXT: OnceLock<HashMapContext> = OnceLock::new();
-static EXPR_CACHE: OnceLock<Mutex<HashMap<String, evalexpr::Node>>> = OnceLock::new();
-
-thread_local! {
-    /// Expressions already warned about on this render thread, so per-frame
-    /// evaluation reports each broken expression once instead of flooding the
-    /// log. Thread-local (renders are single-threaded) and cleared by
-    /// [`reset_expression_warnings`] at the start of each render, so one
-    /// serve-mode job's warnings are never suppressed by an earlier job's.
-    static WARNED_EXPRS: std::cell::RefCell<std::collections::HashSet<String>> =
-        std::cell::RefCell::new(std::collections::HashSet::new());
-}
-
-/// Clears this thread's warned-expressions set. Called at the start of each
-/// render so every job reports its own broken expressions.
-pub fn reset_expression_warnings() {
-    WARNED_EXPRS.with(|w| w.borrow_mut().clear());
-}
-
-/// Logs at warn level the first time `expr` fails on this render; later
-/// failures of the same expression are silent (they would repeat every
-/// frame). The message is built lazily so the steady-state per-frame cost of
-/// an already-warned expression is a single set lookup.
-fn warn_expression_once(expr: &str, message: impl FnOnce() -> String) {
-    WARNED_EXPRS.with(|w| {
-        let mut warned = w.borrow_mut();
-        if !warned.contains(expr) {
-            warned.insert(expr.to_string());
-            log::warn!("{}", message());
-        }
-    });
-}
-
-thread_local! {
-    /// The absolute timeline position (seconds) of the frame currently being
-    /// rendered. SPEC §4.3 distinguishes `time` (absolute) from `clip_time`
-    /// (relative to the clip start). Absolute time is constant across every
-    /// expression evaluated within a single frame, so rather than threading it
-    /// through every `evaluate_*` signature we publish it once per frame here
-    /// and `build_eval_context` reads it for the `time` variable.
-    static CURRENT_ABSOLUTE_TIME: Cell<Option<f32>> = const { Cell::new(None) };
-}
-
-/// Publishes the absolute timeline time for the frame about to be rendered.
-/// Must be called once at the start of each frame (before any expression is
-/// evaluated) so the `time` variable resolves to the global timeline position.
-pub fn set_current_absolute_time(time: f32) {
-    CURRENT_ABSOLUTE_TIME.with(|c| c.set(Some(time)));
-}
-
-fn get_float_helper(val: &evalexpr::Value) -> Result<f64, evalexpr::EvalexprError> {
-    if let Ok(f) = val.as_float() {
-        Ok(f)
-    } else if let Ok(i) = val.as_int() {
-        Ok(i as f64)
-    } else {
-        Err(evalexpr::EvalexprError::expected_number(val.clone()))
-    }
-}
-
-fn get_base_context() -> &'static HashMapContext {
-    BASE_CONTEXT.get_or_init(|| {
-        let mut context = HashMapContext::new();
-        let _ = context.set_value("pi".into(), (std::f64::consts::PI).into());
-        let _ = context.set_function("pi".into(), evalexpr::Function::new(|_argument| {
-            Ok(evalexpr::Value::Float(std::f64::consts::PI))
-        }));
-
-        let _ = context.set_function("sin".into(), evalexpr::Function::new(|argument| {
-            let val = get_float_helper(argument)?;
-            Ok(evalexpr::Value::Float(val.sin()))
-        }));
-
-        let _ = context.set_function("cos".into(), evalexpr::Function::new(|argument| {
-            let val = get_float_helper(argument)?;
-            Ok(evalexpr::Value::Float(val.cos()))
-        }));
-
-        let _ = context.set_function("tan".into(), evalexpr::Function::new(|argument| {
-            let val = get_float_helper(argument)?;
-            Ok(evalexpr::Value::Float(val.tan()))
-        }));
-
-        let _ = context.set_function("abs".into(), evalexpr::Function::new(|argument| {
-            let val = get_float_helper(argument)?;
-            Ok(evalexpr::Value::Float(val.abs()))
-        }));
-
-        let _ = context.set_function("sqrt".into(), evalexpr::Function::new(|argument| {
-            let val = get_float_helper(argument)?;
-            Ok(evalexpr::Value::Float(val.sqrt()))
-        }));
-
-        let _ = context.set_function("pow".into(), evalexpr::Function::new(|argument| {
-            let tuple = argument.as_tuple()?;
-            if tuple.len() != 2 {
-                return Err(evalexpr::EvalexprError::CustomMessage(format!(
-                    "pow expects exactly 2 arguments, got {}",
-                    tuple.len()
-                )));
-            }
-            let base = get_float_helper(&tuple[0])?;
-            let exponent = get_float_helper(&tuple[1])?;
-            Ok(evalexpr::Value::Float(base.powf(exponent)))
-        }));
-
-        // `min`/`max`/`clamp` are documented in SPEC §4.2. evalexpr ships
-        // built-in min/max, but we register float-coercing versions here so
-        // mixed int/float arguments behave consistently, and `clamp` (which
-        // has no built-in) is available at all.
-        let _ = context.set_function("min".into(), evalexpr::Function::new(|argument| {
-            let tuple = argument.as_tuple()?;
-            if tuple.len() != 2 {
-                return Err(evalexpr::EvalexprError::CustomMessage(format!(
-                    "min expects exactly 2 arguments, got {}",
-                    tuple.len()
-                )));
-            }
-            let a = get_float_helper(&tuple[0])?;
-            let b = get_float_helper(&tuple[1])?;
-            Ok(evalexpr::Value::Float(a.min(b)))
-        }));
-
-        let _ = context.set_function("max".into(), evalexpr::Function::new(|argument| {
-            let tuple = argument.as_tuple()?;
-            if tuple.len() != 2 {
-                return Err(evalexpr::EvalexprError::CustomMessage(format!(
-                    "max expects exactly 2 arguments, got {}",
-                    tuple.len()
-                )));
-            }
-            let a = get_float_helper(&tuple[0])?;
-            let b = get_float_helper(&tuple[1])?;
-            Ok(evalexpr::Value::Float(a.max(b)))
-        }));
-
-        let _ = context.set_function("clamp".into(), evalexpr::Function::new(|argument| {
-            let tuple = argument.as_tuple()?;
-            if tuple.len() != 3 {
-                return Err(evalexpr::EvalexprError::CustomMessage(format!(
-                    "clamp expects exactly 3 arguments (x, min, max), got {}",
-                    tuple.len()
-                )));
-            }
-            let x = get_float_helper(&tuple[0])?;
-            let lo = get_float_helper(&tuple[1])?;
-            let hi = get_float_helper(&tuple[2])?;
-            // Guard against inverted bounds so the result stays within [lo, hi].
-            Ok(evalexpr::Value::Float(x.max(lo).min(hi)))
-        }));
-
-        context
-    })
-}
-
-fn build_eval_context(clip_time: f32, duration: f32, width: u32, height: u32) -> HashMapContext {
-    let mut context = get_base_context().clone();
-    // `time` is the absolute timeline position; fall back to clip_time when no
-    // frame is in progress (e.g. CPU-only spot-check label evaluation).
-    let abs_time = CURRENT_ABSOLUTE_TIME.with(|c| c.get()).unwrap_or(clip_time);
-    let _ = context.set_value("time".into(), (abs_time as f64).into());
-    let _ = context.set_value("clip_time".into(), (clip_time as f64).into());
-    let _ = context.set_value("clip_duration".into(), (duration as f64).into());
-    let _ = context.set_value("comp_width".into(), (width as i64).into());
-    let _ = context.set_value("comp_height".into(), (height as i64).into());
-    context
-}
-
-/// Evaluates a single math expression string via `evalexpr`
-/// with `time`,
-/// `clip_time`, `clip_duration`, `comp_width`, `comp_height`, and `pi` available as variables.
-/// Falls back to a plain `f32::parse` if the expression engine can't handle it.
-pub fn evaluate_simple_expression(expr: &str, clip_time: f32, duration: f32, width: u32, height: u32, default: f32) -> f32 {
-    // Replace dots only in recognized variable names to avoid mangling decimal literals.
-    let cleaned_expr = expr
-        .replace("comp.width", "comp_width")
-        .replace("comp.height", "comp_height")
-        .replace("clip.time", "clip_time")
-        .replace("clip.duration", "clip_duration");
-
-    let cache = EXPR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut cache_guard = cache.lock().unwrap();
-    let compiled = if let Some(node) = cache_guard.get(&cleaned_expr) {
-        Some(node.clone())
-    } else {
-        match evalexpr::build_operator_tree(&cleaned_expr) {
-            Ok(node) => {
-                cache_guard.insert(cleaned_expr.clone(), node.clone());
-                Some(node)
-            }
-            Err(e) => {
-                warn_expression_once(&cleaned_expr, || format!(
-                    "Expression '{}' failed to parse: {}. Falling back to plain-number parsing / the default value",
-                    expr, e
-                ));
-                None
-            }
-        }
-    };
-    drop(cache_guard);
-
-    if let Some(node) = compiled {
-        let context = build_eval_context(clip_time, duration, width, height);
-        match node.eval_with_context(&context) {
-            Ok(evalexpr::Value::Float(result)) => return result as f32,
-            Ok(evalexpr::Value::Int(result)) => return result as f32,
-            Ok(other) => warn_expression_once(&cleaned_expr, || format!(
-                "Expression '{}' returned non-numeric value {:?}; using the default value",
-                expr, other
-            )),
-            Err(e) => warn_expression_once(&cleaned_expr, || format!(
-                "Expression '{}' failed to evaluate: {}. Using the default value",
-                expr, e
-            )),
-        }
-    }
-
-    // Fallback: try parsing the raw string as a number
-    expr.parse::<f32>().unwrap_or(default)
-}
-
-#[cfg(test)]
-mod expr_keyframe_tests {
-    use super::*;
-
-    fn approx(a: f32, b: f32) -> bool { (a - b).abs() < 1e-3 }
-
-    #[test]
-    fn clamp_min_max_are_available() {
-        // clamp(x, lo, hi)
-        assert!(approx(evaluate_simple_expression("clamp(5.0, 0.0, 1.0)", 0.0, 1.0, 100, 100, -999.0), 1.0));
-        assert!(approx(evaluate_simple_expression("clamp(-5.0, 0.0, 1.0)", 0.0, 1.0, 100, 100, -999.0), 0.0));
-        assert!(approx(evaluate_simple_expression("clamp(0.3, 0.0, 1.0)", 0.0, 1.0, 100, 100, -999.0), 0.3));
-        // min / max with mixed int/float
-        assert!(approx(evaluate_simple_expression("min(3, 2.0)", 0.0, 1.0, 100, 100, -999.0), 2.0));
-        assert!(approx(evaluate_simple_expression("max(3, 2.0)", 0.0, 1.0, 100, 100, -999.0), 3.0));
-    }
-
-    #[test]
-    fn time_variable_uses_absolute_timeline() {
-        // Absolute time = 4.0, clip-relative time passed in = 1.0
-        set_current_absolute_time(4.0);
-        let v = serde_json::json!({ "expression": "time" });
-        assert!(approx(evaluate_float(&v, 1.0, 5.0, 100, 100, 0.0), 4.0), "time should be absolute");
-        let v2 = serde_json::json!({ "expression": "clip_time" });
-        assert!(approx(evaluate_float(&v2, 1.0, 5.0, 100, 100, 0.0), 1.0), "clip_time should be relative");
-    }
-
-    #[test]
-    fn keyframe_easing_is_applied() {
-        // Two keyframes 0->1 over [0,1] with ease_in (t*t). At t=0.5 -> 0.25, not 0.5.
-        let kf = serde_json::json!([
-            { "time": 0.0, "value": 0.0, "easing": "ease_in" },
-            { "time": 1.0, "value": 1.0 }
-        ]);
-        let v = evaluate_float(&kf, 0.5, 1.0, 100, 100, 0.0);
-        assert!(approx(v, 0.25), "ease_in at midpoint should be 0.25, got {}", v);
-
-        // Linear (no easing) -> 0.5
-        let kf_lin = serde_json::json!([
-            { "time": 0.0, "value": 0.0 },
-            { "time": 1.0, "value": 1.0 }
-        ]);
-        assert!(approx(evaluate_float(&kf_lin, 0.5, 1.0, 100, 100, 0.0), 0.5));
-    }
-
-    #[test]
-    fn keyframe_cubic_bezier_easing() {
-        // Linear bezier control points reproduce the identity curve.
-        let kf = serde_json::json!([
-            { "time": 0.0, "value": 0.0, "easing": [0.0, 0.0, 1.0, 1.0] },
-            { "time": 1.0, "value": 10.0 }
-        ]);
-        let v = evaluate_float(&kf, 0.5, 1.0, 100, 100, 0.0);
-        assert!(approx(v, 5.0), "linear bezier at midpoint should be 5.0, got {}", v);
-    }
-
-    #[test]
-    fn vec2_expression_handles_inner_commas() {
-        // Each component is a function call whose own arguments contain commas;
-        // the top-level split must only break between the two components.
-        let v = serde_json::json!({ "expression": "[min(2, 3), max(1, 4)]" });
-        let out = evaluate_vec2(&v, 0.0, 1.0, 100, 100, [-1.0, -1.0]);
-        assert!(approx(out[0], 2.0) && approx(out[1], 4.0), "got {:?}", out);
-    }
-
-    #[test]
-    fn split_top_level_commas_ignores_nested() {
-        assert_eq!(split_top_level_commas("a, b"), vec!["a", " b"]);
-        assert_eq!(split_top_level_commas("clamp(x, 0, 1), y"), vec!["clamp(x, 0, 1)", " y"]);
-        assert_eq!(split_top_level_commas("f(g(1,2), 3), h"), vec!["f(g(1,2), 3)", " h"]);
-    }
 }
 
 #[cfg(test)]
@@ -1975,7 +1423,35 @@ mod validation_tests {
                 { "id": "t1", "type": "fade", "duration": 0.5, "from": "a", "to": "b" }
             ]
         }])));
-        assert!(spec.validate_references().is_ok());
+        assert!(spec.validate().is_ok());
+    }
+
+    #[test]
+    fn zero_dimensions_or_fps_fail_validation() {
+        let mut json = base_spec(serde_json::json!([]));
+        json["composition"] = serde_json::json!({
+            "width": 0, "height": 16, "fps": 0, "duration": -1.0
+        });
+        let err = spec_from(json).validate().unwrap_err().to_string();
+        assert!(err.contains("width and height must be positive"), "{err}");
+        assert!(err.contains("fps must be positive"), "{err}");
+        assert!(err.contains("duration must be a finite non-negative"), "{err}");
+    }
+
+    #[test]
+    fn missing_clip_type_params_fail_validation() {
+        let spec = spec_from(base_spec(serde_json::json!([{
+            "id": "main",
+            "clips": [
+                { "id": "m", "type": "media", "duration": 1.0 },
+                { "id": "s", "type": "solid", "duration": 1.0 },
+                { "id": "t", "type": "text", "duration": 1.0 }
+            ]
+        }])));
+        let err = spec.validate().unwrap_err().to_string();
+        assert!(err.contains("missing `asset`"), "{err}");
+        assert!(err.contains("missing `solid_params`"), "{err}");
+        assert!(err.contains("missing `text_params`"), "{err}");
     }
 
     #[test]
@@ -1984,7 +1460,7 @@ mod validation_tests {
             "id": "main",
             "clips": [{ "id": "a", "type": "media", "asset": "nope", "duration": 1.0 }]
         }])));
-        let err = spec.validate_references().unwrap_err();
+        let err = spec.validate().unwrap_err().to_string();
         assert!(err.contains("clip 'a'") && err.contains("unknown asset 'nope'"), "{err}");
     }
 
@@ -1997,8 +1473,11 @@ mod validation_tests {
                 { "id": "t1", "type": "fade", "duration": 0.5, "from": "a", "to": "ghost" }
             ]
         }])));
-        let err = spec.validate_references().unwrap_err();
-        assert!(err.contains("transition 't1'") && err.contains("unknown clip 'ghost'"), "{err}");
+        let err = spec.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("transition 't1'") && err.contains("unknown clip 'ghost'"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2010,7 +1489,7 @@ mod validation_tests {
                 "effects": [{ "type": "preset", "preset": "ghost-preset" }]
             }]
         }])));
-        let err = spec.validate_references().unwrap_err();
+        let err = spec.validate().unwrap_err().to_string();
         assert!(err.contains("unknown preset 'ghost-preset'"), "{err}");
     }
 
@@ -2024,8 +1503,11 @@ mod validation_tests {
             "id": "music",
             "clips": [{ "id": "m1", "asset": "ghost-song", "duration": 1.0 }]
         }]);
-        let err = spec_from(json).validate_references().unwrap_err();
-        assert!(err.contains("audio track 'music'") && err.contains("unknown asset 'ghost-song'"), "{err}");
+        let err = spec_from(json).validate().unwrap_err().to_string();
+        assert!(
+            err.contains("audio track 'music'") && err.contains("unknown asset 'ghost-song'"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2038,7 +1520,7 @@ mod validation_tests {
             "id": "music",
             "clips": [{ "id": "m1", "asset": "ttf", "duration": 1.0 }]
         }]);
-        let err = spec_from(json).validate_references().unwrap_err();
+        let err = spec_from(json).validate().unwrap_err().to_string();
         assert!(err.contains("not an audio or video asset"), "{err}");
     }
 
@@ -2051,7 +1533,7 @@ mod validation_tests {
                 "text_params": { "text": "hi", "font": "ghost-font" }
             }]
         }])));
-        let err = spec.validate_references().unwrap_err();
+        let err = spec.validate().unwrap_err().to_string();
         assert!(err.contains("unknown font asset 'ghost-font'"), "{err}");
     }
 
@@ -2070,8 +1552,8 @@ mod validation_tests {
                 { "id": "t1", "type": "fade", "duration": 0.5, "from": "a", "to": "ghost" }
             ]
         }])));
-        let err = spec.validate_references().unwrap_err();
-        assert!(err.contains("3 broken references"), "{err}");
+        let err = spec.validate().unwrap_err().to_string();
+        assert!(err.contains("3 errors"), "{err}");
     }
 
     #[test]
@@ -2087,13 +1569,12 @@ mod validation_tests {
             { "name": "p1", "inputs": [], "filters": [{ "type": "preset", "preset": "p2" }] },
             { "name": "p2", "inputs": [], "filters": [{ "type": "preset", "preset": "p1" }] }
         ]);
-        let err = spec_from(json).validate_references().unwrap_err();
+        let err = spec_from(json).validate().unwrap_err().to_string();
         assert!(err.contains("preset cycle detected"), "{err}");
     }
 
     #[test]
     fn deep_preset_nesting_is_reported() {
-        // p0 → p1 → … → p6: deeper than expand_effects' depth-5 budget.
         let mut json = base_spec(serde_json::json!([{
             "id": "main",
             "clips": [{
@@ -2112,7 +1593,7 @@ mod validation_tests {
             })
             .collect();
         json["presets"] = serde_json::Value::Array(presets);
-        let err = spec_from(json).validate_references().unwrap_err();
+        let err = spec_from(json).validate().unwrap_err().to_string();
         assert!(err.contains("preset nesting deeper than 5"), "{err}");
     }
 
@@ -2127,7 +1608,7 @@ mod validation_tests {
         let spec = spec_with_encode(serde_json::json!({
             "crf": 28, "preset": "slow", "max_bitrate": "12M"
         }));
-        assert!(spec.validate_references().is_ok());
+        assert!(spec.validate().is_ok());
         let enc = spec.output.encode().unwrap();
         assert_eq!(enc.crf, Some(28));
         assert_eq!(enc.preset.as_deref(), Some("slow"));
@@ -2136,21 +1617,21 @@ mod validation_tests {
     #[test]
     fn encode_crf_out_of_range_fails() {
         let spec = spec_with_encode(serde_json::json!({ "crf": 60 }));
-        let err = spec.validate_references().unwrap_err();
+        let err = spec.validate().unwrap_err().to_string();
         assert!(err.contains("crf must be 0–51"), "{err}");
     }
 
     #[test]
     fn encode_unknown_preset_fails() {
         let spec = spec_with_encode(serde_json::json!({ "preset": "warp" }));
-        let err = spec.validate_references().unwrap_err();
+        let err = spec.validate().unwrap_err().to_string();
         assert!(err.contains("unknown preset 'warp'"), "{err}");
     }
 
     #[test]
     fn encode_bad_max_bitrate_fails() {
         let spec = spec_with_encode(serde_json::json!({ "max_bitrate": "fast" }));
-        let err = spec.validate_references().unwrap_err();
+        let err = spec.validate().unwrap_err().to_string();
         assert!(err.contains("'fast' is not a bitrate"), "{err}");
     }
 
@@ -2191,9 +1672,10 @@ mod validation_tests {
             preset: Some("pair".to_string()),
             params: None,
         }];
-        let expanded = spec.expand_effects(&effects, 0.0, 1.0, 16, 16, 0);
+        let ctx = EvalContext::clip_only(0.0, 1.0, 16, 16);
+        let expanded = spec.expand_effects(&effects, ctx, 0);
         let factor = &expanded[0].params.as_ref().unwrap()["factor"];
-        let evaluated = evaluate_float(factor, 0.0, 1.0, 16, 16, -1.0);
+        let evaluated = evaluate_float(factor, ctx, -1.0);
         assert!(
             (evaluated - 12.0).abs() < 1e-4,
             "expected $x + $x_scale = 12.0, got {evaluated} from {factor}"

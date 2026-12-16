@@ -1,5 +1,5 @@
 use log::{error, LevelFilter};
-use render::config::sort_value_keyframes;
+use render::eval::sort_value_keyframes;
 use render::pipeline::{self, RenderOptions};
 use render::serve::{serve, ServeOptions};
 use std::fs::File;

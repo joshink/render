@@ -26,6 +26,7 @@
 //! See its doc comment for why this is sound here.
 
 use crate::config::REMOTE_SCHEMES;
+use crate::error::{RenderError, Result};
 use crate::pipeline::{self, Progress, RenderOptions};
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -141,7 +142,7 @@ pub struct ServeOptions {
 /// still-queued jobs, then join the worker threads so in-flight renders run
 /// to completion (and their temp files / ffmpeg children are cleaned up)
 /// before the process exits.
-pub fn serve(opts: ServeOptions) -> Result<(), String> {
+pub fn serve(opts: ServeOptions) -> Result<()> {
     let (queue_tx, queue_rx) = mpsc::sync_channel::<QueueItem>(opts.queue_capacity.max(1));
     let queue_rx = Arc::new(Mutex::new(queue_rx));
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
@@ -158,7 +159,7 @@ pub fn serve(opts: ServeOptions) -> Result<(), String> {
         let handle = std::thread::Builder::new()
             .name(format!("render-worker-{}", worker_id))
             .spawn(move || worker_loop(worker_id, queue_rx, render_opts, expiry, shutting_down))
-            .map_err(|e| format!("Failed to spawn render worker: {}", e))?;
+            .map_err(|e| RenderError::io("Failed to spawn render worker", e))?;
         worker_handles.push(handle);
     }
 
@@ -169,7 +170,7 @@ pub fn serve(opts: ServeOptions) -> Result<(), String> {
         std::thread::Builder::new()
             .name("job-janitor".to_string())
             .spawn(move || janitor_loop(registry, expiry))
-            .map_err(|e| format!("Failed to spawn job janitor: {}", e))?;
+            .map_err(|e| RenderError::io("Failed to spawn job janitor", e))?;
     }
 
     let app = Router::new()
@@ -182,13 +183,13 @@ pub fn serve(opts: ServeOptions) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(|e| format!("Failed to start tokio runtime: {}", e))?;
+        .map_err(|e| RenderError::io("Failed to start tokio runtime", e))?;
 
     let serve_result = rt.block_on(async move {
         let addr = format!("{}:{}", opts.host, opts.port);
         let listener = tokio::net::TcpListener::bind(&addr)
             .await
-            .map_err(|e| format!("Failed to bind {}: {}", addr, e))?;
+            .map_err(|e| RenderError::io(format!("Failed to bind {}", addr), e))?;
         info!(
             "render serve listening on http://{} ({} render worker{}, queue capacity {})",
             addr,
@@ -199,7 +200,7 @@ pub fn serve(opts: ServeOptions) -> Result<(), String> {
         axum::serve(listener, app)
             .with_graceful_shutdown(shutdown_signal())
             .await
-            .map_err(|e| format!("Server error: {}", e))
+            .map_err(|e| RenderError::Server(format!("Server error: {}", e)))
     });
 
     // HTTP is drained. Workers fail (rather than render) anything still
@@ -306,7 +307,7 @@ fn worker_loop(
             }
             Ok(Err(e)) => {
                 error!("[worker {}] job {} failed: {}", worker_id, id, e);
-                JobState::failed(e)
+                JobState::failed(e.to_string())
             }
             Err(panic) => {
                 let msg = panic_message(panic);
@@ -364,12 +365,12 @@ async fn submit_render(State(state): State<AppState>, headers: HeaderMap, body: 
     };
     let spec_value = match pipeline::spec_json_from_str(src, content_type.contains("kdl")) {
         Ok(v) => v,
-        Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, e.to_string()),
     };
 
     let spec = match pipeline::finalize_spec(spec_value) {
         Ok(s) => s,
-        Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, e.to_string()),
     };
 
     // The server never returns rendered bytes; the deliverable is the remote

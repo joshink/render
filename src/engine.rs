@@ -4,7 +4,12 @@
 //! compute shaders (compositor, built-in effects, and custom user shaders),
 //! and reads the final pixel buffer back to the CPU for encoding.
 
-use crate::config::{RenderSpec, ClipType, Clip, Effect, ShaderRegistry, Transition};
+use crate::config::{
+    get_typed_asset_id_from_effect, Asset, Clip, ClipType, CompositorParams, Effect, RenderSpec,
+    ScaleMode, ShaderRegistry, Transition,
+};
+use crate::error::{RenderError, Result};
+use crate::eval::{evaluate_float, evaluate_vec2, EvalContext};
 use log::error;
 
 /// GPU-side uniform block for custom effect shaders.
@@ -48,13 +53,10 @@ pub struct TransitionEngineParams {
 ///   buffer is returned so the GPU never receives a zero-length binding.
 pub fn pack_custom_params(
     params: &std::collections::HashMap<String, serde_json::Value>,
-    clip_time: f32,
-    duration: f32,
-    width: u32,
-    height: u32,
+    ctx: EvalContext,
 ) -> Vec<u8> {
     let mut keys: Vec<&String> = params.keys().collect();
-    keys.sort(); // Naga reflection should ideally be used here per spec
+    keys.sort(); // Naga reflection replaces this fallback path when shader layout is known
     
     let mut buffer = Vec::new();
     for key in keys {
@@ -115,22 +117,22 @@ pub fn pack_custom_params(
             // WGSL std140 requires vec2<f32> to start on an 8-byte boundary.
             // Insert padding so the shader's struct field lands where it
             // expects, rather than 4 bytes early after an odd scalar run.
-            if buffer.len() % 8 != 0 {
+            if !buffer.len().is_multiple_of(8) {
                 buffer.resize(buffer.len() + 4, 0);
             }
-            let v = crate::config::evaluate_vec2(val, clip_time, duration, width, height, [0.0, 0.0]);
+            let v = evaluate_vec2(val, ctx, [0.0, 0.0]);
             buffer.extend_from_slice(bytemuck::bytes_of(&v[0]));
             buffer.extend_from_slice(bytemuck::bytes_of(&v[1]));
         } else if is_bool {
-            let f = crate::config::evaluate_float(val, clip_time, duration, width, height, 0.0);
+            let f = evaluate_float(val, ctx, 0.0);
             let val_u32 = if f > 0.5 { 1u32 } else { 0u32 };
             buffer.extend_from_slice(bytemuck::bytes_of(&val_u32));
         } else if is_int {
-            let f = crate::config::evaluate_float(val, clip_time, duration, width, height, 0.0);
+            let f = evaluate_float(val, ctx, 0.0);
             let val_i32 = f.round() as i32;
             buffer.extend_from_slice(bytemuck::bytes_of(&val_i32));
         } else {
-            let f = crate::config::evaluate_float(val, clip_time, duration, width, height, 0.0);
+            let f = evaluate_float(val, ctx, 0.0);
             buffer.extend_from_slice(bytemuck::bytes_of(&f));
         }
     }
@@ -146,10 +148,7 @@ fn align_uniform_buffer(buf: &mut Vec<u8>) {
 pub fn pack_effect_params(
     registry: &ShaderRegistry,
     effect: &Effect,
-    clip_time: f32,
-    duration: f32,
-    width: u32,
-    height: u32,
+    ctx: EvalContext,
 ) -> Vec<u8> {
     if let Some(meta) = registry.find_effect(&effect.effect_type) {
         let mut sorted_params = meta.params.clone();
@@ -158,8 +157,6 @@ pub fn pack_effect_params(
         let mut buffer = Vec::new();
         for param in sorted_params {
             if param.param_type == "depth_map" || param.param_type == "lut" {
-                // Asset-reference params bind a texture rather than a scalar; we
-                // pack only a presence flag so the shader knows whether to use it.
                 let mut has_asset = 0i32;
                 if let Some(ref map) = effect.params {
                     if let Some(val) = map.get(&param.name) {
@@ -173,9 +170,11 @@ pub fn pack_effect_params(
                 buffer.extend_from_slice(bytemuck::bytes_of(&has_asset));
             } else {
                 let default_val = param.default;
-                let val_f32 = effect.params.as_ref()
+                let val_f32 = effect
+                    .params
+                    .as_ref()
                     .and_then(|map| map.get(&param.name))
-                    .map(|val| crate::config::evaluate_float(val, clip_time, duration, width, height, default_val))
+                    .map(|val| evaluate_float(val, ctx, default_val))
                     .unwrap_or(default_val);
 
                 if param.param_type == "bool" {
@@ -189,22 +188,17 @@ pub fn pack_effect_params(
 
         align_uniform_buffer(&mut buffer);
         buffer
+    } else if let Some(ref p) = effect.params {
+        pack_custom_params(p, ctx)
     } else {
-        if let Some(ref p) = effect.params {
-            pack_custom_params(p, clip_time, duration, width, height)
-        } else {
-            vec![0u8; 16]
-        }
+        vec![0u8; 16]
     }
 }
 
 pub fn pack_transition_params(
     registry: &ShaderRegistry,
     tr: &Transition,
-    progress: f32,
-    duration: f32,
-    width: u32,
-    height: u32,
+    ctx: EvalContext,
 ) -> Vec<u8> {
     let shader_id = tr.shader.as_deref().unwrap_or(&tr.transition_type);
     if let Some(meta) = registry.find_transition(shader_id) {
@@ -214,9 +208,11 @@ pub fn pack_transition_params(
         let mut buffer = Vec::new();
         for param in sorted_params {
             let default_val = param.default;
-            let val_f32 = tr.params.as_ref()
+            let val_f32 = tr
+                .params
+                .as_ref()
                 .and_then(|map| map.get(&param.name))
-                .map(|val| crate::config::evaluate_float(val, progress * duration, duration, width, height, default_val))
+                .map(|val| evaluate_float(val, ctx, default_val))
                 .unwrap_or(default_val);
 
             if param.param_type == "bool" {
@@ -229,12 +225,10 @@ pub fn pack_transition_params(
 
         align_uniform_buffer(&mut buffer);
         buffer
+    } else if let Some(ref p) = tr.params {
+        pack_custom_params(p, ctx)
     } else {
-        if let Some(ref p) = tr.params {
-            pack_custom_params(p, progress * duration, duration, width, height)
-        } else {
-            vec![0u8; 16]
-        }
+        vec![0u8; 16]
     }
 }
 
@@ -301,96 +295,57 @@ impl Timeline {
 /// They carry state across frames so that each frame can read the previous
 /// frame's feedback output while writing a new one.
 pub struct RenderContext {
-    /// Shared with the per-worker GPU cache (see `pipeline::acquire_gpu`),
-    /// so dropping a `RenderContext` does not tear the device down between
-    /// jobs in serve mode.
-    pub device: std::sync::Arc<wgpu::Device>,
-    pub queue: std::sync::Arc<wgpu::Queue>,
-    /// Effect/transition metadata for the shaders compiled for this render.
-    pub registry: ShaderRegistry,
-    /// Pre-uploaded media/image textures, keyed by asset ID.
-    pub gpu_textures: std::collections::HashMap<String, wgpu::Texture>,
-    /// Pre-loaded font assets, keyed by asset ID.
-    pub font_assets: std::collections::HashMap<String, Vec<u8>>,
-    /// A 1×1 transparent texture used as a fallback when a clip has no asset.
-    pub transparent_texture: wgpu::Texture,
-    /// Dynamic scratch texture used to upload frame-by-frame text layouts.
-    pub text_scratch_texture: wgpu::Texture,
-    /// Ping-pong texture A (see struct-level docs).
-    pub texture_a: wgpu::Texture,
-    /// Ping-pong texture B (see struct-level docs).
-    pub texture_b: wgpu::Texture,
-    /// Transition scratch texture (see struct-level docs) — not part of the
-    /// main ping-pong pair.
-    pub texture_c: wgpu::Texture,
-    /// Transition scratch texture (see struct-level docs) — not part of the
-    /// main ping-pong pair.
-    pub texture_d: wgpu::Texture,
-    /// Clip-effect isolation scratch texture A: when a media/solid/text clip
-    /// carries per-clip `effects`, the clip is rendered onto transparent black
-    /// here, effects ping-pong between `clip_scratch_a`/`clip_scratch_b`, and
-    /// the result is then blended onto the main canvas.
-    pub clip_scratch_a: wgpu::Texture,
-    /// Clip-effect isolation scratch texture B (paired with `clip_scratch_a`).
-    pub clip_scratch_b: wgpu::Texture,
-    /// Feedback texture A — temporal state for effects like flow.
-    pub feedback_texture_a: wgpu::Texture,
-    /// Feedback texture B — temporal state for effects like flow.
-    pub feedback_texture_b: wgpu::Texture,
-    pub compositor_params_buffer: wgpu::Buffer,
-    pub engine_params_buffer: wgpu::Buffer,
-    pub custom_params_buffer: wgpu::Buffer,
-    pub transition_engine_params_buffer: wgpu::Buffer,
-    pub transition_custom_params_buffer: wgpu::Buffer,
-    pub compositor_pipeline: wgpu::ComputePipeline,
-    pub compositor_bind_group_layout: wgpu::BindGroupLayout,
-    /// User-registered custom shader pipelines, keyed by shader asset ID or effect type.
-    pub custom_shader_pipelines: std::collections::HashMap<String, wgpu::ComputePipeline>,
-    pub effect_bind_group_layout: wgpu::BindGroupLayout,
-    pub transition_bind_group_layout: wgpu::BindGroupLayout,
-    pub readback_buffer: wgpu::Buffer,
-    /// Row pitch in bytes, aligned to `wgpu::COPY_BYTES_PER_ROW_ALIGNMENT`.
-    pub bytes_per_row: u32,
-    pub texture_size: wgpu::Extent3d,
-    pub workgroups_x: u32,
-    pub workgroups_y: u32,
+    pub(crate) device: std::sync::Arc<wgpu::Device>,
+    pub(crate) queue: std::sync::Arc<wgpu::Queue>,
+    pub(crate) registry: ShaderRegistry,
+    pub(crate) gpu_textures: std::collections::HashMap<String, wgpu::Texture>,
+    pub(crate) font_assets: std::collections::HashMap<String, Vec<u8>>,
+    pub(crate) transparent_texture: wgpu::Texture,
+    pub(crate) text_scratch_texture: wgpu::Texture,
+    pub(crate) texture_a: wgpu::Texture,
+    pub(crate) texture_b: wgpu::Texture,
+    pub(crate) texture_c: wgpu::Texture,
+    pub(crate) texture_d: wgpu::Texture,
+    pub(crate) clip_scratch_a: wgpu::Texture,
+    pub(crate) clip_scratch_b: wgpu::Texture,
+    pub(crate) feedback_texture_a: wgpu::Texture,
+    pub(crate) feedback_texture_b: wgpu::Texture,
+    pub(crate) compositor_params_buffer: wgpu::Buffer,
+    pub(crate) engine_params_buffer: wgpu::Buffer,
+    pub(crate) custom_params_buffer: wgpu::Buffer,
+    pub(crate) transition_engine_params_buffer: wgpu::Buffer,
+    pub(crate) transition_custom_params_buffer: wgpu::Buffer,
+    pub(crate) compositor_pipeline: wgpu::ComputePipeline,
+    pub(crate) compositor_bind_group_layout: wgpu::BindGroupLayout,
+    pub(crate) custom_shader_pipelines: std::collections::HashMap<String, wgpu::ComputePipeline>,
+    pub(crate) effect_bind_group_layout: wgpu::BindGroupLayout,
+    pub(crate) transition_bind_group_layout: wgpu::BindGroupLayout,
+    pub(crate) readback_buffer: wgpu::Buffer,
+    pub(crate) bytes_per_row: u32,
+    pub(crate) texture_size: wgpu::Extent3d,
+    pub(crate) workgroups_x: u32,
+    pub(crate) workgroups_y: u32,
 }
-
 
 impl RenderContext {
     /// Renders a media, solid, or text clip onto `(input, output)`.
-    ///
-    /// When the clip has no `effects`, it composites directly onto `input`.
-    /// When it has `effects` (including presets), the clip is first rendered
-    /// onto an isolated transparent scratch texture (`clip_scratch_a`), its
-    /// expanded effects are dispatched in order between `clip_scratch_a` and
-    /// `clip_scratch_b`, and the effected result is composited onto `input`
-    /// with the clip's opacity and blend mode.
     fn render_clip_to_texture<'a>(
         &self,
         clip: &Clip,
-        clip_time: f32,
+        ctx: EvalContext,
         spec: &RenderSpec,
-        time: f32,
         input: &mut &'a wgpu::Texture,
         output: &mut &'a wgpu::Texture,
-    ) -> Result<(), String> {
-        let expanded_effects = spec.expand_effects(
-            &clip.effects,
-            clip_time,
-            clip.duration,
-            spec.composition.width,
-            spec.composition.height,
-            0,
-        );
+    ) -> Result<()> {
+        let expanded_effects = spec.expand_effects(&clip.effects, ctx, 0);
 
         if expanded_effects.is_empty() {
             match clip.clip_type {
                 ClipType::Media | ClipType::Solid => {
-                    self.composite_media_clip(clip, clip_time, spec, input, output, false);
+                    self.composite_media_clip(clip, ctx, input, output, false);
                 }
                 ClipType::Text => {
-                    self.composite_text_clip(clip, clip_time, spec, input, output, false);
+                    self.composite_text_clip(clip, ctx, input, output, false);
                 }
                 ClipType::Effect => {}
             }
@@ -403,58 +358,48 @@ impl RenderContext {
 
         match clip.clip_type {
             ClipType::Media | ClipType::Solid => {
-                self.composite_media_clip(clip, clip_time, spec, &mut clip_in, &mut clip_out, true);
+                self.composite_media_clip(clip, ctx, &mut clip_in, &mut clip_out, true);
             }
             ClipType::Text => {
-                self.composite_text_clip(clip, clip_time, spec, &mut clip_in, &mut clip_out, true);
+                self.composite_text_clip(clip, ctx, &mut clip_in, &mut clip_out, true);
             }
             ClipType::Effect => return Ok(()),
         }
 
         self.dispatch_expanded_effects(
             &expanded_effects,
-            time,
-            clip_time,
-            clip.duration,
-            spec,
+            ctx,
+            spec.composition.fps,
             &mut clip_in,
             &mut clip_out,
         )?;
 
-        self.composite_full_frame_layer(clip, clip_time, spec, clip_in, input, output);
+        self.composite_full_frame_layer(clip, ctx, clip_in, input, output);
         Ok(())
     }
+
     /// Renders a single frame, deriving the timeline from `spec` on the fly.
-    ///
-    /// Prefer [`render_frame_with_timeline`](Self::render_frame_with_timeline)
-    /// in a frame loop and build the [`Timeline`] once; this wrapper exists for
-    /// one-off callers (e.g. tests, single-image renders).
-    pub fn render_frame(&self, time: f32, spec: &RenderSpec) -> Result<Vec<u8>, String> {
+    pub fn render_frame(&self, time: f32, spec: &RenderSpec) -> Result<Vec<u8>> {
         let timeline = Timeline::build(spec);
         self.render_frame_with_timeline(time, spec, &timeline)
     }
 
-    /// Renders a single frame of the composition at the given `time` (seconds),
-    /// using a precomputed [`Timeline`] to avoid per-frame re-derivation (and
-    /// per-frame `Transition` clones).
-    ///
-    /// Walks every track bottom-to-top, composites active media/solid/text
-    /// clips, dispatches effect and transition shaders, and returns the final
-    /// RGBA pixel buffer with premultiplied alpha.
+    /// Renders a single frame of the composition at `time` (seconds) using a
+    /// precomputed [`Timeline`], returning straight-alpha RGBA8 pixels.
     pub fn render_frame_with_timeline(
         &self,
         time: f32,
         spec: &RenderSpec,
         timeline: &Timeline,
-    ) -> Result<Vec<u8>, String> {
-        // Publish the absolute timeline time so the `time` expression variable
-        // resolves to the global position (distinct from per-clip `clip_time`).
-        crate::config::set_current_absolute_time(time);
-
+    ) -> Result<Vec<u8>> {
         let mut current_input = &self.texture_a;
         let mut current_output = &self.texture_b;
 
         self.clear_canvas(current_input);
+
+        let comp_w = spec.composition.width;
+        let comp_h = spec.composition.height;
+        let comp_fps = spec.composition.fps;
 
         // Process tracks from bottom to top (Z-order)
         for (track_idx, track) in spec.tracks.iter().enumerate() {
@@ -469,64 +414,63 @@ impl RenderContext {
                 }
             }
 
-            let resolved_transitions = &track_timeline.resolved_transitions;
-            let active_transition = resolved_transitions.iter().find(|(tr, start)| {
-                time >= *start && time <= *start + tr.duration
-            });
+            let active_transition = track_timeline
+                .resolved_transitions
+                .iter()
+                .find(|(tr, start)| time >= *start && time <= *start + tr.duration);
 
             if let Some((tr, start)) = active_transition {
-                let from_clip = track.clips.iter().find(|c| c.id == tr.from);
-                let to_clip = track.clips.iter().find(|c| c.id == tr.to);
-                if let (Some(from_clip), Some(to_clip)) = (from_clip, to_clip) {
-                    let from_idx = track.clips.iter().position(|c| c.id == tr.from).unwrap();
-                    let to_idx = track.clips.iter().position(|c| c.id == tr.to).unwrap();
-                    let start_from = start_times[from_idx];
-                    let start_to = start_times[to_idx];
-                    
-                    let clip_time_a = (time - start_from).clamp(0.0, from_clip.duration);
-                    let clip_time_b = (time - start_to).clamp(0.0, to_clip.duration);
-                    
+                let from_pos = track.clips.iter().position(|c| c.id == tr.from);
+                let to_pos = track.clips.iter().position(|c| c.id == tr.to);
+                if let (Some(from_idx), Some(to_idx)) = (from_pos, to_pos) {
+                    let from_clip = &track.clips[from_idx];
+                    let to_clip = &track.clips[to_idx];
+                    let clip_time_a = (time - start_times[from_idx]).clamp(0.0, from_clip.duration);
+                    let clip_time_b = (time - start_times[to_idx]).clamp(0.0, to_clip.duration);
+
+                    let ctx_a = EvalContext::new(time, clip_time_a, from_clip.duration, comp_w, comp_h);
+                    let ctx_b = EvalContext::new(time, clip_time_b, to_clip.duration, comp_w, comp_h);
+
                     let mut sub_input_a = &self.texture_c;
                     let mut sub_output_a = &self.texture_d;
                     self.copy_texture(current_input, sub_input_a);
-                    self.render_clip_to_texture(from_clip, clip_time_a, spec, time, &mut sub_input_a, &mut sub_output_a)?;
+                    self.render_clip_to_texture(from_clip, ctx_a, spec, &mut sub_input_a, &mut sub_output_a)?;
                     self.copy_texture(sub_input_a, current_output);
 
                     let mut sub_input_b = &self.texture_c;
                     let mut sub_output_b = &self.texture_d;
                     self.copy_texture(current_input, sub_input_b);
-                    self.render_clip_to_texture(to_clip, clip_time_b, spec, time, &mut sub_input_b, &mut sub_output_b)?;
+                    self.render_clip_to_texture(to_clip, ctx_b, spec, &mut sub_input_b, &mut sub_output_b)?;
 
                     let transition_dest = sub_output_b;
                     let progress = ((time - *start).max(0.0) / tr.duration).clamp(0.0, 1.0);
+                    let tr_ctx = EvalContext::new(time, progress * tr.duration, tr.duration, comp_w, comp_h);
 
                     self.dispatch_transition(
                         tr,
                         progress,
+                        tr_ctx,
                         current_output,
                         sub_input_b,
                         transition_dest,
-                        spec,
                     )?;
-                    
+
                     self.copy_texture(transition_dest, current_output);
                     std::mem::swap(&mut current_input, &mut current_output);
                 } else {
-                    // Unreachable for specs that passed `validate_references`;
-                    // guards against directly constructed timelines.
                     error!(
                         "Transition '{}' references missing clip '{}' or '{}' in track '{}'; skipping it",
                         tr.id, tr.from, tr.to, track.id
                     );
                 }
             } else if let Some((clip, clip_time)) = active_clip_info {
+                let ctx = EvalContext::new(time, clip_time, clip.duration, comp_w, comp_h);
                 match clip.clip_type {
                     ClipType::Media | ClipType::Solid | ClipType::Text => {
                         self.render_clip_to_texture(
                             clip,
-                            clip_time,
+                            ctx,
                             spec,
-                            time,
                             &mut current_input,
                             &mut current_output,
                         )?;
@@ -546,17 +490,15 @@ impl RenderContext {
                                 preset: clip.preset.clone(),
                                 params: clip.params.clone(),
                             };
-                            spec.expand_effects(&[temp_effect], clip_time, clip.duration, spec.composition.width, spec.composition.height, 0)
+                            spec.expand_effects(&[temp_effect], ctx, 0)
                         } else {
-                            spec.expand_effects(&clip.effects, clip_time, clip.duration, spec.composition.width, spec.composition.height, 0)
+                            spec.expand_effects(&clip.effects, ctx, 0)
                         };
 
                         self.dispatch_expanded_effects(
                             &expanded_effects,
-                            time,
-                            clip_time,
-                            clip.duration,
-                            spec,
+                            ctx,
+                            comp_fps,
                             &mut current_input,
                             &mut current_output,
                         )?;
@@ -601,67 +543,116 @@ impl RenderContext {
         self.queue.submit(Some(encoder.finish()));
     }
 
+    /// Shared compositor compute pass dispatch: uploads `comp_params`, binds
+    /// `(current_input, media_texture, current_output)`, dispatches the
+    /// compositor shader, and swaps the ping-pong pointers.
+    fn dispatch_compositor_pass<'a>(
+        &self,
+        label: &str,
+        media_texture: &wgpu::Texture,
+        comp_params: &CompositorParams,
+        current_input: &mut &'a wgpu::Texture,
+        current_output: &mut &'a wgpu::Texture,
+    ) {
+        self.queue
+            .write_buffer(&self.compositor_params_buffer, 0, bytemuck::bytes_of(comp_params));
+
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &self.compositor_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&create_default_view(current_input)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&create_default_view(media_texture)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&create_default_view(current_output)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.compositor_params_buffer.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some(label),
+        });
+        {
+            let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(label),
+                timestamp_writes: None,
+            });
+            compute_pass.set_pipeline(&self.compositor_pipeline);
+            compute_pass.set_bind_group(0, &bind_group, &[]);
+            compute_pass.dispatch_workgroups(self.workgroups_x, self.workgroups_y, 1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+        std::mem::swap(current_input, current_output);
+    }
+
     /// Composites a media or solid-colour clip onto the current canvas.
-    ///
-    /// When `isolate_for_effects` is `true`, opacity and blend mode are forced
-    /// to `(1.0, Normal)` so downstream per-clip effect shaders operate on the
-    /// full-strength clip pixels before the final blend pass applies the clip's
-    /// opacity and blend mode.
     fn composite_media_clip<'a>(
         &self,
         clip: &Clip,
-        clip_time: f32,
-        spec: &RenderSpec,
+        ctx: EvalContext,
         current_input: &mut &'a wgpu::Texture,
         current_output: &mut &'a wgpu::Texture,
         isolate_for_effects: bool,
     ) {
-        let mut comp_params = clip.eval_compositor_params(clip_time, spec);
+        let mut comp_params = clip.eval_compositor_params(ctx);
         if isolate_for_effects {
             comp_params.opacity = 1.0;
             comp_params.blend_mode = 0;
         }
 
-        let media_texture_ref = clip.asset.as_ref()
+        let media_texture_ref = clip
+            .asset
+            .as_ref()
             .and_then(|asset_id| self.gpu_textures.get(asset_id))
             .unwrap_or(&self.transparent_texture);
-        let media_texture_view = create_default_view(media_texture_ref);
 
         let mut final_scale = comp_params.scale;
+        let comp_width = ctx.width as f32;
+        let comp_height = ctx.height as f32;
         if clip.clip_type == ClipType::Media {
             let clip_width = media_texture_ref.width() as f32;
             let clip_height = media_texture_ref.height() as f32;
-            let comp_width = spec.composition.width as f32;
-            let comp_height = spec.composition.height as f32;
-
-            let scale_mode = clip.scale_mode.as_deref().unwrap_or("fit");
-            let base_scale = match scale_mode {
-                "stretch" => [comp_width / clip_width, comp_height / clip_height],
-                "fit" => {
+            let base_scale = match clip.scale_mode.unwrap_or_default() {
+                ScaleMode::Stretch => [comp_width / clip_width, comp_height / clip_height],
+                ScaleMode::Fit => {
                     let s = (comp_width / clip_width).min(comp_height / clip_height);
                     [s, s]
                 }
-                "fill" => {
+                ScaleMode::Fill => {
                     let s = (comp_width / clip_width).max(comp_height / clip_height);
                     [s, s]
                 }
-                "natural" => [1.0, 1.0],
-                _ => {
-                    log::warn!("Unknown scale mode '{}', falling back to fit", scale_mode);
-                    let s = (comp_width / clip_width).min(comp_height / clip_height);
-                    [s, s]
-                }
+                ScaleMode::Natural => [1.0, 1.0],
             };
-            final_scale = [comp_params.scale[0] * base_scale[0], comp_params.scale[1] * base_scale[1]];
+            final_scale = [
+                comp_params.scale[0] * base_scale[0],
+                comp_params.scale[1] * base_scale[1],
+            ];
         } else if clip.clip_type == ClipType::Solid {
-            let comp_width = spec.composition.width as f32;
-            let comp_height = spec.composition.height as f32;
-            final_scale = [comp_params.scale[0] * comp_width, comp_params.scale[1] * comp_height];
+            final_scale = [
+                comp_params.scale[0] * comp_width,
+                comp_params.scale[1] * comp_height,
+            ];
         }
 
         let (clip_type_u32, solid_color) = match clip.clip_type {
             ClipType::Solid => {
-                let color = clip.solid_params.as_ref().map(|p| p.color).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                let color = clip
+                    .solid_params
+                    .as_ref()
+                    .map(|p| p.color)
+                    .unwrap_or([0.0, 0.0, 0.0, 1.0]);
                 (1u32, color)
             }
             _ => (0u32, [0.0, 0.0, 0.0, 1.0]),
@@ -671,128 +662,52 @@ impl RenderContext {
         comp_params.clip_type = clip_type_u32;
         comp_params.solid_color = solid_color;
 
-        self.queue.write_buffer(&self.compositor_params_buffer, 0, bytemuck::bytes_of(&comp_params));
-
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Compositor Bind Group"),
-            layout: &self.compositor_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&create_default_view(current_input)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&media_texture_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&create_default_view(current_output)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.compositor_params_buffer.as_entire_binding(),
-                },
-            ],
-        });
-
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Compositor Dispatch"),
-        });
-        {
-            let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Compositor Compute Pass"),
-                timestamp_writes: None,
-            });
-            compute_pass.set_pipeline(&self.compositor_pipeline);
-            compute_pass.set_bind_group(0, &bind_group, &[]);
-            compute_pass.dispatch_workgroups(self.workgroups_x, self.workgroups_y, 1);
-        }
-        self.queue.submit(Some(encoder.finish()));
-        std::mem::swap(current_input, current_output);
+        self.dispatch_compositor_pass(
+            "Compositor (Media/Solid)",
+            media_texture_ref,
+            &comp_params,
+            current_input,
+            current_output,
+        );
     }
 
-    /// Composites a full-canvas layer texture (such as an isolated clip after
-    /// per-clip effects have run) onto `(current_input, current_output)` at
-    /// 1:1 placement, applying the clip's opacity and blend mode.
+    /// Composites a full-canvas layer texture onto `(current_input, current_output)`
+    /// at 1:1 placement, applying the clip's opacity and blend mode.
     fn composite_full_frame_layer<'a>(
         &self,
         clip: &Clip,
-        clip_time: f32,
-        spec: &RenderSpec,
+        ctx: EvalContext,
         layer_texture: &wgpu::Texture,
         current_input: &mut &'a wgpu::Texture,
         current_output: &mut &'a wgpu::Texture,
     ) {
-        let opacity = clip.eval_opacity(clip_time, spec.composition.width, spec.composition.height);
-        let blend_mode = clip.blend_mode.as_ref().map(|b| b.as_u32()).unwrap_or(0);
-        let comp_params = crate::config::CompositorParams {
-            position: [
-                spec.composition.width as f32 * 0.5,
-                spec.composition.height as f32 * 0.5,
-            ],
+        let comp_params = CompositorParams {
+            position: [ctx.width as f32 * 0.5, ctx.height as f32 * 0.5],
             scale: [1.0, 1.0],
             rotation: 0.0,
-            opacity,
+            opacity: clip.eval_opacity(ctx),
             clip_type: 0,
-            blend_mode,
+            blend_mode: clip.blend_mode.unwrap_or_default().as_u32(),
             grayscale: 0,
             brightness: 1.0,
             _padding: [0, 0],
             solid_color: [0.0, 0.0, 0.0, 1.0],
         };
 
-        self.queue.write_buffer(
-            &self.compositor_params_buffer,
-            0,
-            bytemuck::bytes_of(&comp_params),
+        self.dispatch_compositor_pass(
+            "Compositor (Effected Clip)",
+            layer_texture,
+            &comp_params,
+            current_input,
+            current_output,
         );
-
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Compositor Bind Group (Effected Clip)"),
-            layout: &self.compositor_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&create_default_view(current_input)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&create_default_view(layer_texture)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&create_default_view(current_output)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.compositor_params_buffer.as_entire_binding(),
-                },
-            ],
-        });
-
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Compositor Dispatch (Effected Clip)"),
-        });
-        {
-            let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Compositor Compute Pass (Effected Clip)"),
-                timestamp_writes: None,
-            });
-            compute_pass.set_pipeline(&self.compositor_pipeline);
-            compute_pass.set_bind_group(0, &bind_group, &[]);
-            compute_pass.dispatch_workgroups(self.workgroups_x, self.workgroups_y, 1);
-        }
-        self.queue.submit(Some(encoder.finish()));
-        std::mem::swap(current_input, current_output);
     }
 
     /// Composites a text overlay layout clip.
     fn composite_text_clip<'a>(
         &self,
         clip: &Clip,
-        clip_time: f32,
-        spec: &RenderSpec,
+        ctx: EvalContext,
         current_input: &mut &'a wgpu::Texture,
         current_output: &mut &'a wgpu::Texture,
         isolate_for_effects: bool,
@@ -816,40 +731,22 @@ impl RenderContext {
                 Self::simple_to_layout(text_params)
             };
 
-            let mut resolved = crate::layout::resolve_layout_node(
-                &root_node,
-                clip_time,
-                clip.duration,
-                spec.composition.width,
-                spec.composition.height,
-            );
+            let mut resolved = crate::layout::resolve_layout_node(&root_node, ctx);
 
-            resolved.measure(
-                spec.composition.width as f32,
-                spec.composition.height as f32,
-                &self.font_assets,
-            );
-            resolved.arrange(
-                0.0,
-                0.0,
-                spec.composition.width as f32,
-                spec.composition.height as f32,
-            );
+            resolved.measure(ctx.width as f32, ctx.height as f32, &self.font_assets);
+            resolved.arrange(0.0, 0.0, ctx.width as f32, ctx.height as f32);
 
             let mut dest_img = image::ImageBuffer::from_pixel(
-                spec.composition.width,
-                spec.composition.height,
+                ctx.width,
+                ctx.height,
                 image::Rgba([0, 0, 0, 0]),
             );
-            let entrance = text_params.entrance.as_ref();
-            let exit = text_params.exit.as_ref();
             resolved.rasterize(
                 &mut dest_img,
                 &self.font_assets,
-                clip_time,
-                clip.duration,
-                entrance,
-                exit,
+                ctx,
+                text_params.entrance.as_ref(),
+                text_params.exit.as_ref(),
             );
 
             self.queue.write_texture(
@@ -862,58 +759,25 @@ impl RenderContext {
                 &dest_img,
                 wgpu::ImageDataLayout {
                     offset: 0,
-                    bytes_per_row: Some(4 * spec.composition.width),
-                    rows_per_image: Some(spec.composition.height),
+                    bytes_per_row: Some(4 * ctx.width),
+                    rows_per_image: Some(ctx.height),
                 },
                 self.texture_size,
             );
 
-            let media_texture_view = create_default_view(&self.text_scratch_texture);
-            let mut comp_params = clip.eval_compositor_params(clip_time, spec);
+            let mut comp_params = clip.eval_compositor_params(ctx);
             if isolate_for_effects {
                 comp_params.opacity = 1.0;
                 comp_params.blend_mode = 0;
             }
 
-            self.queue.write_buffer(&self.compositor_params_buffer, 0, bytemuck::bytes_of(&comp_params));
-
-            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Compositor Bind Group (Text)"),
-                layout: &self.compositor_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&create_default_view(current_input)),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&media_texture_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&create_default_view(current_output)),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: self.compositor_params_buffer.as_entire_binding(),
-                    },
-                ],
-            });
-
-            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Compositor Dispatch (Text)"),
-            });
-            {
-                let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("Compositor Compute Pass (Text)"),
-                    timestamp_writes: None,
-                });
-                compute_pass.set_pipeline(&self.compositor_pipeline);
-                compute_pass.set_bind_group(0, &bind_group, &[]);
-                compute_pass.dispatch_workgroups(self.workgroups_x, self.workgroups_y, 1);
-            }
-            self.queue.submit(Some(encoder.finish()));
-            std::mem::swap(current_input, current_output);
+            self.dispatch_compositor_pass(
+                "Compositor (Text)",
+                &self.text_scratch_texture,
+                &comp_params,
+                current_input,
+                current_output,
+            );
         }
     }
 
@@ -939,137 +803,189 @@ impl RenderContext {
         &self,
         effect: &Effect,
         shader_id: &str,
-        time: f32,
-        clip_time: f32,
-        duration: f32,
-        progress: f32,
-        spec: &RenderSpec,
+        ctx: EvalContext,
+        fps: u32,
         current_input: &mut &'a wgpu::Texture,
         current_output: &mut &'a wgpu::Texture,
-    ) -> Result<(), String> {
-        if let Some(pipeline) = self.custom_shader_pipelines.get(shader_id) {
-            let engine_params = EngineParams {
-                time,
-                clip_time,
-                progress,
-                width: spec.composition.width,
-                height: spec.composition.height,
-                _padding: [0, 0, 0],
-            };
-            self.queue.write_buffer(&self.engine_params_buffer, 0, bytemuck::bytes_of(&engine_params));
-
-            let custom_params_data = pack_effect_params(&self.registry, effect, clip_time, duration, spec.composition.width, spec.composition.height);
-            self.queue.write_buffer(&self.custom_params_buffer, 0, &custom_params_data);
-
-            let depth_texture_ref = crate::config::get_depth_map_asset_id_from_effects(&self.registry, std::slice::from_ref(effect))
-                .and_then(|asset_id| self.gpu_textures.get(&asset_id))
-                .unwrap_or(&self.transparent_texture);
-            let depth_view = create_default_view(depth_texture_ref);
-
-            let lut_texture_ref = crate::config::get_lut_asset_id_from_effects(&self.registry, std::slice::from_ref(effect))
-                .and_then(|asset_id| self.gpu_textures.get(&asset_id))
-                .unwrap_or(&self.transparent_texture);
-            let lut_view = create_default_view(lut_texture_ref);
-
-            let frame_idx = (time * spec.composition.fps as f32).round() as u32;
-            let (feedback_in, feedback_out) = if frame_idx % 2 == 0 {
-                (&self.feedback_texture_a, &self.feedback_texture_b)
-            } else {
-                (&self.feedback_texture_b, &self.feedback_texture_a)
-            };
-            let feedback_in_view = create_default_view(feedback_in);
-            let feedback_out_view = create_default_view(feedback_out);
-
-            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(&format!("Effect Bind Group: {}", shader_id)),
-                layout: &self.effect_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&create_default_view(current_input)),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&create_default_view(current_output)),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: self.engine_params_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: self.custom_params_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&depth_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(&feedback_in_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::TextureView(&feedback_out_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(&lut_view),
-                    },
-                ],
-            });
-
-            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some(&format!("Effect Dispatch: {}", shader_id)),
-            });
-            {
-                let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some(&format!("Effect Compute Pass: {}", shader_id)),
-                    timestamp_writes: None,
-                });
-                compute_pass.set_pipeline(pipeline);
-                compute_pass.set_bind_group(0, &bind_group, &[]);
-                compute_pass.dispatch_workgroups(self.workgroups_x, self.workgroups_y, 1);
-            }
-            self.queue.submit(Some(encoder.finish()));
-            std::mem::swap(current_input, current_output);
-            Ok(())
-        } else {
-            Err(format!(
+    ) -> Result<()> {
+        let Some(pipeline) = self.custom_shader_pipelines.get(shader_id) else {
+            return Err(RenderError::Shader(format!(
                 "Effect '{}' requires shader pipeline '{}', which was not compiled (available: {})",
                 effect.effect_type,
                 shader_id,
                 self.known_pipeline_ids()
-            ))
+            )));
+        };
+
+        let progress = (ctx.clip_time / ctx.duration.max(f32::EPSILON)).clamp(0.0, 1.0);
+        let engine_params = EngineParams {
+            time: ctx.time,
+            clip_time: ctx.clip_time,
+            progress,
+            width: ctx.width,
+            height: ctx.height,
+            _padding: [0, 0, 0],
+        };
+        self.queue
+            .write_buffer(&self.engine_params_buffer, 0, bytemuck::bytes_of(&engine_params));
+
+        let custom_params_data = pack_effect_params(&self.registry, effect, ctx);
+        self.queue
+            .write_buffer(&self.custom_params_buffer, 0, &custom_params_data);
+
+        let depth_texture_ref = get_typed_asset_id_from_effect(&self.registry, effect, "depth_map")
+            .and_then(|asset_id| self.gpu_textures.get(&asset_id))
+            .unwrap_or(&self.transparent_texture);
+        let depth_view = create_default_view(depth_texture_ref);
+
+        let lut_texture_ref = get_typed_asset_id_from_effect(&self.registry, effect, "lut")
+            .and_then(|asset_id| self.gpu_textures.get(&asset_id))
+            .unwrap_or(&self.transparent_texture);
+        let lut_view = create_default_view(lut_texture_ref);
+
+        let frame_idx = (ctx.time * fps as f32).round() as u32;
+        let (feedback_in, feedback_out) = if frame_idx.is_multiple_of(2) {
+            (&self.feedback_texture_a, &self.feedback_texture_b)
+        } else {
+            (&self.feedback_texture_b, &self.feedback_texture_a)
+        };
+        let feedback_in_view = create_default_view(feedback_in);
+        let feedback_out_view = create_default_view(feedback_out);
+
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&format!("Effect Bind Group: {}", shader_id)),
+            layout: &self.effect_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&create_default_view(current_input)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&create_default_view(current_output)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.engine_params_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.custom_params_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&feedback_in_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&feedback_out_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&lut_view),
+                },
+            ],
+        });
+
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some(&format!("Effect Dispatch: {}", shader_id)),
+        });
+        {
+            let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(&format!("Effect Compute Pass: {}", shader_id)),
+                timestamp_writes: None,
+            });
+            compute_pass.set_pipeline(pipeline);
+            compute_pass.set_bind_group(0, &bind_group, &[]);
+            compute_pass.dispatch_workgroups(self.workgroups_x, self.workgroups_y, 1);
         }
+        self.queue.submit(Some(encoder.finish()));
+        std::mem::swap(current_input, current_output);
+        Ok(())
     }
 
-    /// Verifies that every shader id the spec can dispatch (effects,
-    /// Effect-clip shaders, transitions, presets expanded) exists in the
-    /// compiled pipeline set, so a missing shader fails the render up front
-    /// instead of at first dispatch inside the frame loop.
-    pub fn validate_shader_references(&self, spec: &RenderSpec) -> Result<(), String> {
+    /// Verifies that every shader id the spec can dispatch exists in the
+    /// compiled pipeline set and that every `lut` / `depth_map` effect param
+    /// references a valid declared asset.
+    pub fn validate_shader_references(&self, spec: &RenderSpec) -> Result<()> {
         let mut missing: Vec<String> = spec
             .collect_required_shader_ids()
             .into_iter()
             .filter(|(_, id)| !self.custom_shader_pipelines.contains_key(id))
             .map(|(context, id)| format!("{context}: shader '{id}'"))
             .collect();
-        if missing.is_empty() {
-            return Ok(());
+        if !missing.is_empty() {
+            missing.sort_unstable();
+            missing.dedup();
+            return Err(RenderError::Shader(format!(
+                "Spec references {} shader pipeline(s) that were not compiled:\n  - {}\nAvailable pipelines: {}",
+                missing.len(),
+                missing.join("\n  - "),
+                self.known_pipeline_ids()
+            )));
         }
-        missing.sort_unstable();
-        missing.dedup();
-        Err(format!(
-            "Spec references {} shader pipeline(s) that were not compiled:\n  - {}\nAvailable pipelines: {}",
-            missing.len(),
-            missing.join("\n  - "),
-            self.known_pipeline_ids()
-        ))
+
+        // Validate LUT and depth_map asset references inside effects.
+        let mut bad_assets = Vec::new();
+        for track in &spec.tracks {
+            for clip in &track.clips {
+                let context = format!("track '{}', clip '{}'", track.id, clip.id);
+                let dummy_ctx = EvalContext::clip_only(
+                    0.0,
+                    clip.duration,
+                    spec.composition.width,
+                    spec.composition.height,
+                );
+                let expanded = spec.expand_effects(&clip.effects, dummy_ctx, 0);
+                for effect in &expanded {
+                    if let Some(lut_id) =
+                        get_typed_asset_id_from_effect(&self.registry, effect, "lut")
+                    {
+                        match spec.assets.get(&lut_id) {
+                            None => bad_assets.push(format!(
+                                "{context}: effect '{}' references unknown LUT asset '{lut_id}'",
+                                effect.effect_type
+                            )),
+                            Some(Asset::Lut { .. }) => {}
+                            Some(_) => bad_assets.push(format!(
+                                "{context}: effect '{}' references asset '{lut_id}', which is not a lut asset",
+                                effect.effect_type
+                            )),
+                        }
+                    }
+                    if let Some(depth_id) =
+                        get_typed_asset_id_from_effect(&self.registry, effect, "depth_map")
+                    {
+                        match spec.assets.get(&depth_id) {
+                            None => bad_assets.push(format!(
+                                "{context}: effect '{}' references unknown depth_map asset '{depth_id}'",
+                                effect.effect_type
+                            )),
+                            Some(Asset::Image { .. } | Asset::Video { .. }) => {}
+                            Some(_) => bad_assets.push(format!(
+                                "{context}: effect '{}' references depth_map asset '{depth_id}', which is not an image/video asset",
+                                effect.effect_type
+                            )),
+                        }
+                    }
+                }
+            }
+        }
+        if !bad_assets.is_empty() {
+            return Err(RenderError::Validation(format!(
+                "Spec has {} invalid effect asset reference(s):\n  - {}",
+                bad_assets.len(),
+                bad_assets.join("\n  - ")
+            )));
+        }
+
+        Ok(())
     }
 
-    /// Sorted, comma-separated list of compiled shader pipeline ids, for
-    /// missing-pipeline error messages.
     fn known_pipeline_ids(&self) -> String {
         let mut known: Vec<&str> = self
             .custom_shader_pipelines
@@ -1083,25 +999,18 @@ impl RenderContext {
     fn dispatch_expanded_effects<'a>(
         &self,
         effects: &[Effect],
-        time: f32,
-        clip_time: f32,
-        duration: f32,
-        spec: &RenderSpec,
+        ctx: EvalContext,
+        fps: u32,
         current_input: &mut &'a wgpu::Texture,
         current_output: &mut &'a wgpu::Texture,
-    ) -> Result<(), String> {
-        let progress = (clip_time / duration).clamp(0.0, 1.0);
-
+    ) -> Result<()> {
         for effect in effects {
             let shader_id = effect.shader.as_ref().unwrap_or(&effect.effect_type);
             self.dispatch_effect(
                 effect,
                 shader_id,
-                time,
-                clip_time,
-                duration,
-                progress,
-                spec,
+                ctx,
+                fps,
                 current_input,
                 current_output,
             )?;
@@ -1111,75 +1020,80 @@ impl RenderContext {
 
     fn dispatch_transition(
         &self,
-        tr: &crate::config::Transition,
+        tr: &Transition,
         progress: f32,
+        ctx: EvalContext,
         tex_from: &wgpu::Texture,
         tex_to: &wgpu::Texture,
         output_tex: &wgpu::Texture,
-        spec: &RenderSpec,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         let shader_id = tr.shader.as_deref().unwrap_or(&tr.transition_type);
-        if let Some(pipeline) = self.custom_shader_pipelines.get(shader_id) {
-            let transition_params = TransitionEngineParams {
-                progress,
-                duration: tr.duration,
-                width: spec.composition.width,
-                height: spec.composition.height,
-            };
-            self.queue.write_buffer(&self.transition_engine_params_buffer, 0, bytemuck::bytes_of(&transition_params));
-
-            let custom_params_data = pack_transition_params(&self.registry, tr, progress, tr.duration, spec.composition.width, spec.composition.height);
-            self.queue.write_buffer(&self.transition_custom_params_buffer, 0, &custom_params_data);
-
-            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(&format!("Transition Bind Group: {}", shader_id)),
-                layout: &self.transition_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&create_default_view(tex_from)),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&create_default_view(tex_to)),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&create_default_view(output_tex)),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: self.transition_engine_params_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: self.transition_custom_params_buffer.as_entire_binding(),
-                    },
-                ],
-            });
-
-            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some(&format!("Transition Dispatch: {}", shader_id)),
-            });
-            {
-                let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some(&format!("Transition Compute Pass: {}", shader_id)),
-                    timestamp_writes: None,
-                });
-                compute_pass.set_pipeline(pipeline);
-                compute_pass.set_bind_group(0, &bind_group, &[]);
-                compute_pass.dispatch_workgroups(self.workgroups_x, self.workgroups_y, 1);
-            }
-            self.queue.submit(Some(encoder.finish()));
-            Ok(())
-        } else {
-            Err(format!(
+        let Some(pipeline) = self.custom_shader_pipelines.get(shader_id) else {
+            return Err(RenderError::Shader(format!(
                 "Transition '{}' requires shader pipeline '{}', which was not compiled (available: {})",
                 tr.id,
                 shader_id,
                 self.known_pipeline_ids()
-            ))
+            )));
+        };
+
+        let transition_params = TransitionEngineParams {
+            progress,
+            duration: tr.duration,
+            width: ctx.width,
+            height: ctx.height,
+        };
+        self.queue.write_buffer(
+            &self.transition_engine_params_buffer,
+            0,
+            bytemuck::bytes_of(&transition_params),
+        );
+
+        let custom_params_data = pack_transition_params(&self.registry, tr, ctx);
+        self.queue
+            .write_buffer(&self.transition_custom_params_buffer, 0, &custom_params_data);
+
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&format!("Transition Bind Group: {}", shader_id)),
+            layout: &self.transition_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&create_default_view(tex_from)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&create_default_view(tex_to)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&create_default_view(output_tex)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.transition_engine_params_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.transition_custom_params_buffer.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some(&format!("Transition Dispatch: {}", shader_id)),
+        });
+        {
+            let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(&format!("Transition Compute Pass: {}", shader_id)),
+                timestamp_writes: None,
+            });
+            compute_pass.set_pipeline(pipeline);
+            compute_pass.set_bind_group(0, &bind_group, &[]);
+            compute_pass.dispatch_workgroups(self.workgroups_x, self.workgroups_y, 1);
         }
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
     }
 
     fn copy_texture(&self, source: &wgpu::Texture, destination: &wgpu::Texture) {
@@ -1223,10 +1137,10 @@ impl RenderContext {
     /// darken every semi-transparent pixel in the saved file.
     ///
     /// The video path premultiplies separately (see
-    /// [`premultiply_alpha_on_black`] in `main.rs`) because ffmpeg drops the
+    /// `premultiply_alpha_on_black` in `pipeline.rs`) because ffmpeg drops the
     /// alpha channel when converting to an opaque pixel format, and
     /// premultiplied RGB is exactly the result of flattening onto black.
-    fn readback_pixels(&self, source_texture: &wgpu::Texture, spec: &RenderSpec) -> Result<Vec<u8>, String> {
+    fn readback_pixels(&self, source_texture: &wgpu::Texture, spec: &RenderSpec) -> Result<Vec<u8>> {
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Readback Encoder"),
         });
@@ -1252,26 +1166,22 @@ impl RenderContext {
         let buffer_slice = self.readback_buffer.slice(..);
         let (sender, receiver) = std::sync::mpsc::channel();
         buffer_slice.map_async(wgpu::MapMode::Read, move |v| {
-            // Receiver gone means the render already failed elsewhere; don't
-            // panic inside the driver callback on top of it.
             let _ = sender.send(v);
         });
 
         self.device.poll(wgpu::Maintain::Wait);
 
-        // Typically GPU device loss; the caller decides whether that fails
-        // one job or the whole process — never exit from library code.
         match receiver.recv() {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                return Err(format!(
+                return Err(RenderError::Gpu(format!(
                     "Failed to map GPU readback buffer: {e} (usually device loss or a validation error)"
-                ))
+                )))
             }
             Err(_) => {
-                return Err(
+                return Err(RenderError::Gpu(
                     "GPU readback callback never fired (device lost while polling?)".to_string(),
-                )
+                ))
             }
         }
 
@@ -1306,7 +1216,7 @@ mod pack_tests {
         params.insert("a".to_string(), serde_json::json!(1.0));
         params.insert("z".to_string(), serde_json::json!([2.0, 3.0]));
 
-        let buf = pack_custom_params(&params, 0.0, 1.0, 100, 100);
+        let buf = pack_custom_params(&params, EvalContext::clip_only(0.0, 1.0, 100, 100));
 
         assert_eq!(&buf[0..4], bytemuck::bytes_of(&1.0f32), "scalar at offset 0");
         assert_eq!(&buf[4..8], &[0u8; 4], "padding before vec2");

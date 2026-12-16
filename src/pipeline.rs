@@ -13,6 +13,8 @@
 use crate::config::*;
 use crate::download::fetch_remote_url;
 use crate::engine::{EngineParams, RenderContext, Timeline, TransitionEngineParams};
+use crate::error::{RenderError, Result};
+use crate::eval::{reset_expression_warnings, sort_value_keyframes};
 use crate::upload::{upload_gcs, upload_mux, upload_s3, upload_signed_url};
 use log::{error, info, warn};
 use serde::Serialize;
@@ -102,29 +104,32 @@ pub fn print_performance_profile(t: &PerformanceTimings) {
 /// Shared by [`load_spec_file`] (which dispatches on file extension) and the
 /// HTTP server (which dispatches on `Content-Type`) so the two entry points
 /// can never drift apart in what they accept.
-pub fn spec_json_from_str(src: &str, is_kdl: bool) -> Result<serde_json::Value, String> {
+pub fn spec_json_from_str(src: &str, is_kdl: bool) -> Result<serde_json::Value> {
     if is_kdl {
-        crate::kdl_spec::kdl_to_spec_json(src).map_err(|e| format!("Invalid KDL spec:\n{}", e))
+        crate::kdl_spec::kdl_to_spec_json(src)
+            .map_err(|e| RenderError::SpecParse(format!("Invalid KDL spec:\n{}", e)))
     } else {
-        serde_json::from_str(src).map_err(|e| format!("Invalid JSON spec: {}", e))
+        serde_json::from_str(src)
+            .map_err(|e| RenderError::SpecParse(format!("Invalid JSON spec: {}", e)))
     }
 }
 
 /// Reads a spec file from disk, transpiling `.kdl` sources to spec JSON.
-pub fn load_spec_file(path: &std::path::Path) -> Result<serde_json::Value, String> {
+pub fn load_spec_file(path: &std::path::Path) -> Result<serde_json::Value> {
     let is_kdl = path
         .extension()
         .map(|e| e.eq_ignore_ascii_case("kdl"))
         .unwrap_or(false);
     let src = std::fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read spec file {:?}: {}", path, e))?;
-    spec_json_from_str(&src, is_kdl).map_err(|e| format!("Error in spec {:?}: {}", path, e))
+        .map_err(|e| RenderError::io(format!("Failed to read spec file {:?}", path), e))?;
+    spec_json_from_str(&src, is_kdl)
+        .map_err(|e| RenderError::SpecParse(format!("Error in spec {:?}: {}", path, e)))
 }
 
 /// Applies a dotted-path override (e.g. `composition.width = 1920`) onto the
 /// raw spec JSON, creating intermediate objects as needed. The value string is
 /// coerced to number/bool/null where it parses as one.
-pub fn apply_override(json: &mut serde_json::Value, path: &str, value_str: &str) -> Result<(), String> {
+pub fn apply_override(json: &mut serde_json::Value, path: &str, value_str: &str) -> Result<()> {
     let json_val = if let Ok(n) = value_str.parse::<i64>() {
         serde_json::Value::Number(n.into())
     } else if let Ok(f) = value_str.parse::<f64>() {
@@ -151,7 +156,7 @@ pub fn apply_override(json: &mut serde_json::Value, path: &str, value_str: &str)
 
     let parts: Vec<&str> = path.split('.').collect();
     if parts.is_empty() {
-        return Err("Empty path".to_string());
+        return Err(RenderError::SpecParse("Empty override path".to_string()));
     }
 
     let mut current = json;
@@ -164,7 +169,9 @@ pub fn apply_override(json: &mut serde_json::Value, path: &str, value_str: &str)
                 map.insert(part.to_string(), json_val);
                 return Ok(());
             } else {
-                return Err("Failed to convert value to object".to_string());
+                return Err(RenderError::SpecParse(
+                    "Failed to convert value to object".to_string(),
+                ));
             }
         } else {
             if !current.is_object() {
@@ -181,13 +188,12 @@ pub fn apply_override(json: &mut serde_json::Value, path: &str, value_str: &str)
 }
 
 /// Sorts keyframes, deserializes the raw spec JSON into a [`RenderSpec`], and
-/// validates every cross-reference so broken specs fail here with a full list
-/// of problems instead of rendering silently wrong output.
-pub fn finalize_spec(mut spec_value: serde_json::Value) -> Result<RenderSpec, String> {
+/// validates composition settings, encode settings, and every cross-reference.
+pub fn finalize_spec(mut spec_value: serde_json::Value) -> Result<RenderSpec> {
     sort_value_keyframes(&mut spec_value);
-    let spec: RenderSpec =
-        serde_json::from_value(spec_value).map_err(|e| format!("Invalid render spec: {}", e))?;
-    spec.validate_references()?;
+    let spec: RenderSpec = serde_json::from_value(spec_value)
+        .map_err(|e| RenderError::SpecParse(format!("Invalid render spec: {}", e)))?;
+    spec.validate()?;
     Ok(spec)
 }
 
@@ -267,7 +273,7 @@ pub fn resolve_asset_path(path: &str) -> std::path::PathBuf {
 
 /// Downloads any `http(s)://` asset paths in the spec to local cache files,
 /// rewriting the spec paths in place.
-pub fn fetch_remote_assets(spec: &mut RenderSpec) -> Result<(), String> {
+pub fn fetch_remote_assets(spec: &mut RenderSpec) -> Result<()> {
     for (asset_id, asset) in &mut spec.assets {
         let (kind, path) = match asset {
             Asset::Video { path } => ("Video", path),
@@ -280,7 +286,7 @@ pub fn fetch_remote_assets(spec: &mut RenderSpec) -> Result<(), String> {
         if path.starts_with("http://") || path.starts_with("https://") {
             info!("Fetching remote {} asset '{}' from URL: {}", kind, asset_id, path);
             *path = fetch_remote_url(path).map_err(|e| {
-                format!("Failed to fetch remote {} asset '{}': {}", kind, asset_id, e)
+                RenderError::Download(format!("Failed to fetch remote {} asset '{}': {}", kind, asset_id, e))
             })?;
         }
     }
@@ -289,23 +295,23 @@ pub fn fetch_remote_assets(spec: &mut RenderSpec) -> Result<(), String> {
 
 // ─── Asset loading ────────────────────────────────────────────────────────────
 
-/// Loads all image/video assets from the spec, resizes them to the composition
-/// size, and returns them as an RGBA hashmap keyed by asset ID.
-fn load_asset_images(spec: &RenderSpec) -> Result<HashMap<String, image::RgbaImage>, String> {
+fn load_asset_images(spec: &RenderSpec) -> Result<HashMap<String, image::RgbaImage>> {
     let mut cpu_images: HashMap<String, image::RgbaImage> = HashMap::new();
     for (asset_id, asset) in &spec.assets {
         match asset {
             Asset::Image { path } | Asset::Video { path } => {
-                let img = image::open(path)
-                    .map_err(|e| format!("Failed to load asset '{}' from {}: {}", asset_id, path, e))?;
+                let img = image::open(path).map_err(|e| {
+                    RenderError::Asset(format!("Failed to load asset '{}' from {}: {}", asset_id, path, e))
+                })?;
                 let img = img.to_rgba8();
                 info!("Loaded asset '{}' from {} ({}x{})", asset_id, path, img.width(), img.height());
                 cpu_images.insert(asset_id.clone(), img);
             }
             Asset::Lut { path } => {
                 let resolved = resolve_asset_path(path);
-                let atlas = crate::lut::load_lut_atlas(&resolved)
-                    .map_err(|e| format!("Failed to load LUT asset '{}': {}", asset_id, e))?;
+                let atlas = crate::lut::load_lut_atlas(&resolved).map_err(|e| {
+                    RenderError::Asset(format!("Failed to load LUT asset '{}': {}", asset_id, e))
+                })?;
                 info!(
                     "Loaded LUT asset '{}' from {:?} (atlas {}x{})",
                     asset_id, resolved, atlas.width(), atlas.height()
@@ -318,25 +324,22 @@ fn load_asset_images(spec: &RenderSpec) -> Result<HashMap<String, image::RgbaIma
     Ok(cpu_images)
 }
 
-fn load_font_assets(spec: &RenderSpec) -> Result<HashMap<String, Vec<u8>>, String> {
+fn load_font_assets(spec: &RenderSpec) -> Result<HashMap<String, Vec<u8>>> {
     let mut font_assets = HashMap::new();
     for (asset_id, asset) in &spec.assets {
         if let Asset::Font { path, .. } = asset {
             let resolved_path = resolve_asset_path(path);
-            // A declared font that can't load is fatal, matching the policy
-            // for every other asset kind: continuing would silently render
-            // blank or mis-measured text.
             let bytes = std::fs::read(&resolved_path).map_err(|e| {
-                format!(
-                    "Failed to read font asset '{}' from {:?}: {}",
-                    asset_id, resolved_path, e
+                RenderError::io(
+                    format!("Failed to read font asset '{}' from {:?}", asset_id, resolved_path),
+                    e,
                 )
             })?;
             if swash::FontRef::from_index(&bytes, 0).is_none() {
-                return Err(format!(
+                return Err(RenderError::Asset(format!(
                     "Font asset '{}' ({:?}) is not a parseable font file",
                     asset_id, resolved_path
-                ));
+                )));
             }
             info!("Loaded font asset '{}' from {:?}", asset_id, resolved_path);
             font_assets.insert(asset_id.clone(), bytes);
@@ -379,7 +382,7 @@ pub fn invalidate_gpu_cache() {
 }
 
 /// Returns this thread's cached GPU device, initialising it on first use.
-fn acquire_gpu() -> Result<GpuHandle, String> {
+fn acquire_gpu() -> Result<GpuHandle> {
     GPU_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some(handle) = cache.as_ref() {
@@ -393,7 +396,7 @@ fn acquire_gpu() -> Result<GpuHandle, String> {
 
 /// Creates the wgpu instance, selects a high-performance adapter, and opens
 /// the device + queue.
-fn init_gpu() -> Result<GpuHandle, String> {
+fn init_gpu() -> Result<GpuHandle> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::all(),
         ..Default::default()
@@ -404,7 +407,7 @@ fn init_gpu() -> Result<GpuHandle, String> {
         compatible_surface: None,
         force_fallback_adapter: false,
     }))
-    .ok_or_else(|| "Failed to find an appropriate GPU adapter".to_string())?;
+    .ok_or_else(|| RenderError::Gpu("Failed to find an appropriate GPU adapter".to_string()))?;
 
     let adapter_name = adapter.get_info().name.clone();
 
@@ -417,7 +420,7 @@ fn init_gpu() -> Result<GpuHandle, String> {
         },
         None,
     ))
-    .map_err(|e| format!("Failed to create GPU device: {}", e))?;
+    .map_err(|e| RenderError::Gpu(format!("Failed to create GPU device: {}", e)))?;
 
     Ok((std::sync::Arc::new(device), std::sync::Arc::new(queue), adapter_name))
 }
@@ -700,12 +703,12 @@ fn compile_pipelines(
     device: &wgpu::Device,
     spec: &RenderSpec,
     include_paths: &[std::path::PathBuf],
-) -> Result<PipelineSet, String> {
+) -> Result<PipelineSet> {
     let mut registry = ShaderRegistry::default();
     let lib_path = get_library_path();
     let compositor_path = lib_path.join("compositor.wgsl");
     let compositor_shader_str = std::fs::read_to_string(&compositor_path)
-        .map_err(|e| format!("Failed to read compositor.wgsl from {:?}: {}", compositor_path, e))?;
+        .map_err(|e| RenderError::io(format!("Failed to read compositor.wgsl from {:?}", compositor_path), e))?;
 
     // Bindings: 0 = canvas (input), 1 = clip media texture, 2 = output,
     // 3 = CompositorParams uniform. Must match compositor.wgsl.
@@ -862,7 +865,7 @@ fn compile_pipelines(
             if !custom_shader_pipelines.contains_key(asset_id) {
                 let resolved_path = resolve_asset_path(path);
                 let shader_str = std::fs::read_to_string(&resolved_path)
-                    .map_err(|e| format!("Failed to read shader {:?}: {}", resolved_path, e))?;
+                    .map_err(|e| RenderError::io(format!("Failed to read shader {:?}", resolved_path), e))?;
 
                 if let Some(metadata_str) = extract_transition_metadata(&shader_str) {
                     if let Ok(meta) = serde_json::from_str::<TransitionMetadata>(&metadata_str) {
@@ -1203,7 +1206,7 @@ fn run_render_loop(
     progress: &dyn Fn(Progress),
     render_dur: &mut std::time::Duration,
     save_dur: &mut std::time::Duration,
-) -> Result<String, String> {
+) -> Result<String> {
     let dest_path = spec.output.path();
     let is_remote = spec.output.is_remote();
     let is_movie = spec.output.is_movie();
@@ -1211,26 +1214,18 @@ fn run_render_loop(
     let render_output_path = if is_remote {
         let temp_dir = std::env::temp_dir();
         let ext = if is_movie { "mp4" } else { "png" };
-        // A uuid rather than pid+timestamp: serve-mode workers share a pid and
-        // can dequeue jobs in the same millisecond, which would make two jobs
-        // write (and the first one's guard delete) the same temp file.
         let temp_file = temp_dir.join(format!("render_output_{}.{}", uuid::Uuid::new_v4(), ext));
         temp_file.to_string_lossy().to_string()
     } else {
         dest_path.to_string()
     };
 
-    // RAII guard: ensures temp file is cleaned up even if we panic during
-    // rendering or upload. Disarmed (set to None) for local outputs.
     let _temp_guard = TempFileGuard {
         path: if is_remote { Some(render_output_path.clone()) } else { None },
     };
 
-    // Derive the timeline (clip start times + resolved transitions) once; it is
-    // a pure function of the spec and would otherwise be recomputed for every
-    // frame, re-cloning every transition each time.
     let timeline = Timeline::build(spec);
-    let render_frame = |time: f32| -> Result<Vec<u8>, String> {
+    let render_frame = |time: f32| -> Result<Vec<u8>> {
         render_context.render_frame_with_timeline(time, spec, &timeline)
     };
 
@@ -1248,15 +1243,12 @@ fn run_render_loop(
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("Failed to spawn ffmpeg process: {}", e))?;
+            .map_err(|e| RenderError::io("Failed to spawn ffmpeg process", e))?;
         let mut ffmpeg = ChildGuard::new(ffmpeg_child);
 
         let mut ffmpeg_stdin = ffmpeg
             .take_stdin()
-            .ok_or_else(|| "Failed to open stdin for ffmpeg".to_string())?;
-        // Drain stderr on a thread so ffmpeg can't block on a full pipe; the
-        // captured output goes into the error message if encoding fails (in
-        // serve mode the job error is otherwise just an exit code).
+            .ok_or_else(|| RenderError::Encode("Failed to open stdin for ffmpeg".to_string()))?;
         let stderr_handle = ffmpeg.take_stderr().map(|mut err| {
             std::thread::spawn(move || {
                 use std::io::Read;
@@ -1275,8 +1267,6 @@ fn run_render_loop(
             let mut unpadded_pixels = render_frame(time)?;
             *render_dur += frame_render_start.elapsed();
 
-            // Debug PNGs are saved with straight alpha (matching the final image
-            // path), so write them before flattening for the video stream.
             if let Some(ref run_dir) = opts.debug_run_dir {
                 if spot_check_frames.contains_key(&frame) {
                     let frame_save_path = run_dir.join("frames").join(format!("frame_{:04}.png", frame));
@@ -1286,19 +1276,20 @@ fn run_render_loop(
                         spec.composition.width,
                         spec.composition.height,
                         image::ExtendedColorType::Rgba8,
-                    ).map_err(|e| format!("Failed to save debug spot check frame: {}", e))?;
+                    )
+                    .map_err(|e| {
+                        RenderError::Encode(format!("Failed to save debug spot check frame: {}", e))
+                    })?;
                     info!("Exported debug frame {} to {:?}", frame, frame_save_path);
                 }
             }
 
-            // ffmpeg drops alpha for yuv420p; flatten onto black so transparency
-            // resolves correctly instead of leaking full-intensity RGB.
             premultiply_alpha_on_black(&mut unpadded_pixels);
 
             let frame_save_start = Instant::now();
             ffmpeg_stdin
                 .write_all(&unpadded_pixels)
-                .map_err(|e| format!("Failed to write raw frame to ffmpeg: {}", e))?;
+                .map_err(|e| RenderError::io("Failed to write raw frame to ffmpeg", e))?;
             *save_dur += frame_save_start.elapsed();
         }
 
@@ -1306,21 +1297,19 @@ fn run_render_loop(
         std::mem::drop(ffmpeg_stdin);
         let status = ffmpeg
             .wait()
-            .map_err(|e| format!("Failed to wait for ffmpeg: {}", e))?;
+            .map_err(|e| RenderError::io("Failed to wait for ffmpeg", e))?;
         let stderr_output = stderr_handle
             .and_then(|h| h.join().ok())
             .unwrap_or_default();
         if !status.success() {
-            // Deliberately stricter than the pre-service CLI, which logged the
-            // failure but still uploaded the (likely corrupt) file and exited 0.
             let lines: Vec<&str> = stderr_output.lines().collect();
             let tail = &lines[lines.len().saturating_sub(15)..];
-            return Err(format!(
+            return Err(RenderError::Encode(format!(
                 "ffmpeg failed with exit code {:?}; stderr (last {} lines):\n{}",
                 status.code(),
                 tail.len(),
                 tail.join("\n")
-            ));
+            )));
         }
         *save_dur += finish_save_start.elapsed();
         report_encode_stats(&render_output_path, spec);
@@ -1339,7 +1328,10 @@ fn run_render_loop(
                 spec.composition.width,
                 spec.composition.height,
                 image::ExtendedColorType::Rgba8,
-            ).map_err(|e| format!("Failed to save debug spot check frame: {}", e))?;
+            )
+            .map_err(|e| {
+                RenderError::Encode(format!("Failed to save debug spot check frame: {}", e))
+            })?;
             info!("Exported debug frame 0 to {:?}", frame_save_path);
         }
 
@@ -1351,7 +1343,7 @@ fn run_render_loop(
             spec.composition.height,
             image::ExtendedColorType::Rgba8,
         )
-        .map_err(|e| format!("Failed to save output image: {}", e))?;
+        .map_err(|e| RenderError::Encode(format!("Failed to save output image: {}", e)))?;
         *save_dur += frame_save_start.elapsed();
     }
 
@@ -1364,9 +1356,6 @@ fn run_render_loop(
     let upload_start = Instant::now();
 
     let spec_creds = spec.output.credentials();
-    // Each branch resolves to the output's final handle: the destination URI,
-    // except for Mux, whose meaningful handle (the asset id) is only known
-    // after upload.
     let upload_result = if dest_path.starts_with("http://") || dest_path.starts_with("https://") {
         upload_signed_url(&render_output_path, dest_path).map(|()| dest_path.to_string())
     } else if dest_path.starts_with("s3://") {
@@ -1379,10 +1368,12 @@ fn run_render_loop(
         let (token_id, token_secret, _) = resolve_upload_creds(spec_creds, &opts.mux_token_id, &opts.mux_token_secret);
         upload_mux(&render_output_path, token_id, token_secret)
     } else {
-        Err(format!("Unsupported remote scheme in output: {}", dest_path))
+        Err(RenderError::Upload(format!(
+            "Unsupported remote scheme in output: {}",
+            dest_path
+        )))
     };
 
-    // Either way, temp_guard removes the local temp file on drop.
     match upload_result {
         Ok(final_output) => {
             info!("Upload completed successfully in {:?}", upload_start.elapsed());
@@ -1390,7 +1381,7 @@ fn run_render_loop(
         }
         Err(e) => {
             error!("Upload failed: {}", e);
-            Err(format!("Upload failed: {}", e))
+            Err(RenderError::Upload(format!("Upload failed: {}", e)))
         }
     }
 }
@@ -1425,12 +1416,12 @@ pub fn render(
     mut spec: RenderSpec,
     opts: &RenderOptions,
     progress: &dyn Fn(Progress),
-) -> Result<RenderOutcome, String> {
+) -> Result<RenderOutcome> {
     let start_time = Instant::now();
 
     // Renders are single-threaded; give this job a clean warned-expressions
     // set so warnings from an earlier job on this worker don't suppress its own.
-    crate::config::reset_expression_warnings();
+    reset_expression_warnings();
 
     progress(Progress::FetchingAssets);
     fetch_remote_assets(&mut spec)?;
